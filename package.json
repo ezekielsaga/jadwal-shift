@@ -1,0 +1,14 @@
+{
+  "description": "Pengatur Jadwal Shift — versi web mandiri banyak toko, tiap toko leader/crew/jadwal sendiri, crew bergabung pakai kode undangan",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "main": "server.js",
+  "name": "jadwal-shift-web",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "bash test.sh"
+  },
+  "version": "2.0.0"
+}
