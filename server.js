@@ -138,6 +138,7 @@ function createSchema() {
     shift_id INTEGER,
     note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',  -- pending | done | rejected
+    visibility TEXT NOT NULL DEFAULT 'public', -- public | leader (hanya leader/co-leader + pembuat)
     decided_by INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -227,6 +228,9 @@ if (!tableColumns('users').includes('theme'))
 // Kolom suara notifikasi per user; akun lama mulai menyala.
 if (!tableColumns('users').includes('notif_sound'))
   db.exec('ALTER TABLE users ADD COLUMN notif_sound INTEGER NOT NULL DEFAULT 1');
+// Kolom privasi request jadwal; request lama dianggap publik (semua bisa baca).
+if (tableColumns('schedule_requests').length && !tableColumns('schedule_requests').includes('visibility'))
+  db.exec("ALTER TABLE schedule_requests ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'");
 // Kolom foto tema per user; akun lama tanpa foto tetap normal.
 for (const [col, type] of [['theme_photo','BLOB'],['theme_photo_type','TEXT'],['theme_photo_at','INTEGER']]) {
   if (!tableColumns('users').includes(col))
@@ -497,15 +501,18 @@ function maybeRemindLeader(u) {
 
 // ---------- request jadwal ----------
 const REQ_KINDS = ['libur', 'shift', 'catatan'];
+const REQ_VISIBILITIES = ['public', 'leader'];
 function scheduleRequestRows(storeId, viewer) {
   return db.prepare(
     `SELECT r.*, u.name AS u_name, u.display_name AS u_display, u.leader_alias AS u_alias, u.role AS u_role,
             s.name AS shift_name, s.start_time AS shift_start, s.color AS shift_color
      FROM schedule_requests r JOIN users u ON u.id=r.user_id
      LEFT JOIN shift_types s ON s.id=r.shift_id
-     WHERE r.store_id=? ORDER BY (r.status='pending') DESC, r.date, r.id DESC LIMIT 100`).all(storeId)
+     WHERE r.store_id=? AND (r.visibility<>'leader' OR ?=1 OR r.user_id=?)
+     ORDER BY (r.status='pending') DESC, r.date, r.id DESC LIMIT 100`)
+    .all(storeId, viewer.role === 'leader' ? 1 : 0, viewer.id)
     .map(r => ({
-      id: r.id, date: r.date, kind: r.kind, note: r.note, status: r.status,
+      id: r.id, date: r.date, kind: r.kind, note: r.note, status: r.status, visibility: r.visibility || 'public',
       user: { id: r.user_id, role: r.u_role,
         displayName: effectiveName({ id: r.user_id, name: r.u_name, display_name: r.u_display, leader_alias: r.u_alias }, viewer) },
       shift: r.shift_id ? { id: r.shift_id, name: r.shift_name || '(shift dihapus)',
@@ -1176,7 +1183,7 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true });
   }
 
-  // ---------- request jadwal (terbaca semua orang di toko) ----------
+  // ---------- request jadwal (publik terbaca semua; privat hanya leader/co-leader + pembuat) ----------
   if (p === '/api/schedule-requests' && method === 'GET') {
     if (needLogin()) return;
     return send(res, 200, { ok: true, requests: scheduleRequestRows(me.store_id, me) });
@@ -1195,10 +1202,13 @@ async function api(req, res, url) {
       shiftId = sh.id;
     }
     if (body.kind === 'catatan' && !note) return err(res, 400, 'Isi keterangan request-nya dulu ya.');
+    const visibility = body.visibility === undefined ? 'public' : body.visibility;
+    if (!REQ_VISIBILITIES.includes(visibility))
+      return err(res, 400, 'Privasi request tidak dikenal. Pilih Semua orang bisa baca atau Hanya leader & co-leader.');
     const info = db.prepare(
-      `INSERT INTO schedule_requests (store_id,user_id,date,kind,shift_id,note,status,created_at,updated_at)
-       VALUES (?,?,?,?,?,?,'pending',?,?)`)
-      .run(me.store_id, me.id, body.date, body.kind, shiftId, note, now(), now());
+      `INSERT INTO schedule_requests (store_id,user_id,date,kind,shift_id,note,status,visibility,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,'pending',?,?,?)`)
+      .run(me.store_id, me.id, body.date, body.kind, shiftId, note, visibility, now(), now());
     const kindLabel = body.kind === 'libur' ? 'minta libur' : body.kind === 'shift' ? 'minta shift tertentu' : 'menulis catatan jadwal';
     // Notif hanya untuk leader lain agar tidak berisik untuk semua crew.
     notifyUsers(me.store_id, leaderIds(me.store_id, me.id), 'schedule_request',
@@ -2789,9 +2799,8 @@ const indexHtml = [
   "    : `<p class=\"muted hint\">Kamu bisa melihat jadwal di sini. Yang mengatur jadwal adalah leader.</p>`;",
   "  html += scheduleRequestsHtml(board.scheduleRequests || []);",
   "  app.innerHTML = html;",
-  "  initScheduleRequestForm();",
   "}",
-  "// ---------- request jadwal (terbaca semua orang di toko) ----------",
+  "// ---------- request jadwal (catatan di bawah jadwal; formulir di panel + privasi) ----------",
   "function reqKindLabel(r){",
   "  if (r.kind==='libur') return 'Minta libur';",
   "  if (r.kind==='shift') return 'Minta shift ' + (r.shift ? r.shift.name : '');",
@@ -2803,9 +2812,25 @@ const indexHtml = [
   "  return `<span class=\"pill ${m[1]}\">${m[0]}</span>`;",
   "}",
   "function scheduleRequestsHtml(requests){",
-  "  const tomorrow = dateStr(new Date(Date.now()+DAY));",
   "  let html = `<div class=\"card\"><h2>Request Jadwal</h2>",
-  "    <p class=\"muted\">Crew, leader, dan co-leader bisa request jadwal untuk dirinya. Semua orang di toko ini bisa membaca request-nya, leader yang menandai sudah diatur/ditolak.</p>",
+  "    <p class=\"muted\">Catatan request di bawah jadwal. Yang publik bisa dibaca semua orang di toko ini; yang 🔒 hanya leader & co-leader.</p>",
+  "    <button class=\"btn small\" onclick=\"openRequestForm()\">+ Request Jadwal</button>`;",
+  "  if (requests.length) html += requests.map(r=>`<div class=\"rowitem\"><div class=\"grow swapline\">",
+  "      <b>${esc(r.user.displayName)}</b> • ${esc(reqKindLabel(r))}<br>",
+  "      ${fmtLongDate(r.date)}${r.note?`<br><span class=\"muted\">“${esc(r.note)}”</span>`:''}<br>",
+  "      ${reqStatusPill(r.status)}${r.visibility==='leader'?' <span class=\"pill wait\">🔒 Hanya leader</span>':''}</div>",
+  "      ${r.canDecide?`<button class=\"btn small\" onclick=\"decideRequest(${r.id},'done')\">Sudah diatur</button>",
+  "        <button class=\"btn small danger\" onclick=\"decideRequest(${r.id},'rejected')\">Tolak</button>`:''}",
+  "      ${r.canDelete?`<button class=\"btn small secondary\" onclick=\"deleteRequest(${r.id})\">Hapus</button>`:''}",
+  "    </div>`).join('');",
+  "  else html += `<p class=\"muted\" style=\"margin-top:10px\">Belum ada request jadwal.</p>`;",
+  "  html += `</div>`;",
+  "  return html;",
+  "}",
+  "function openRequestForm(){",
+  "  const tomorrow = dateStr(new Date(Date.now()+DAY));",
+  "  openSheet(`<h3>Request Jadwal</h3>",
+  "    <p class=\"muted\">Crew, leader, dan co-leader bisa request jadwal untuk dirinya. Leader yang menandai sudah diatur/ditolak.</p>",
   "    <label>Tanggal</label><input type=\"date\" id=\"reqDate\" value=\"${tomorrow}\">",
   "    <label>Jenis request</label><select id=\"reqKind\">",
   "      <option value=\"libur\">Minta libur</option>",
@@ -2815,19 +2840,13 @@ const indexHtml = [
   "      ${(board?board.shifts:[]).map(sh=>`<option value=\"${sh.id}\">${esc(sh.name)}${sh.start_time?' '+sh.start_time.replace(':','.') : ''}</option>`).join('')}</select></div>",
   "    <label>Keterangan (boleh kosong, maks 200 karakter)</label>",
   "    <textarea id=\"reqNote\" maxlength=\"200\" rows=\"2\" placeholder=\"Contoh: ada acara keluarga / bisa masuk Middle\"></textarea>",
+  "    <label>Siapa yang bisa membaca?</label><select id=\"reqVisibility\">",
+  "      <option value=\"public\">Semua orang bisa baca</option>",
+  "      <option value=\"leader\">🔒 Hanya leader & co-leader</option></select>",
   "    <div class=\"error\" id=\"reqErr\"></div>",
-  "    <button class=\"btn\" id=\"reqSubmit\">Kirim Request Jadwal</button>`;",
-  "  if (requests.length) html += requests.map(r=>`<div class=\"rowitem\"><div class=\"grow swapline\">",
-  "      <b>${esc(r.user.displayName)}</b> • ${esc(reqKindLabel(r))}<br>",
-  "      ${fmtLongDate(r.date)}${r.note?`<br><span class=\"muted\">“${esc(r.note)}”</span>`:''}<br>",
-  "      ${reqStatusPill(r.status)}</div>",
-  "      ${r.canDecide?`<button class=\"btn small\" onclick=\"decideRequest(${r.id},'done')\">Sudah diatur</button>",
-  "        <button class=\"btn small danger\" onclick=\"decideRequest(${r.id},'rejected')\">Tolak</button>`:''}",
-  "      ${r.canDelete?`<button class=\"btn small secondary\" onclick=\"deleteRequest(${r.id})\">Hapus</button>`:''}",
-  "    </div>`).join('');",
-  "  else html += `<p class=\"muted\" style=\"margin-top:10px\">Belum ada request jadwal.</p>`;",
-  "  html += `</div>`;",
-  "  return html;",
+  "    <button class=\"btn\" id=\"reqSubmit\">Kirim Request Jadwal</button>",
+  "    <button class=\"btn secondary\" onclick=\"closeSheet()\">Batal</button>`);",
+  "  initScheduleRequestForm();",
   "}",
   "function initScheduleRequestForm(){",
   "  const kind = $('#reqKind'); if (!kind) return;",
@@ -2835,7 +2854,9 @@ const indexHtml = [
   "  $('#reqSubmit').onclick = async ()=>{",
   "    try {",
   "      await api('/api/schedule-requests/create', { date:$('#reqDate').value, kind:kind.value,",
-  "        shiftId: kind.value==='shift' ? Number($('#reqShift').value) : null, note:$('#reqNote').value });",
+  "        shiftId: kind.value==='shift' ? Number($('#reqShift').value) : null, note:$('#reqNote').value,",
+  "        visibility: $('#reqVisibility').value });",
+  "      closeSheet();",
   "      alert('Request jadwal terkirim. Leader dapat notifikasinya.');",
   "      viewBoard();",
   "    } catch(e){ $('#reqErr').textContent = e.message; }",
