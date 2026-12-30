@@ -51,6 +51,8 @@ function createSchema() {
     pass_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'crew',          -- leader | crew
     status TEXT NOT NULL DEFAULT 'pending',     -- pending | active | rejected | kicked
+    display_name TEXT,                          -- nama tampilan pilihan user sendiri
+    leader_alias TEXT,                          -- nama panggilan khusus di mata leader toko
     is_main INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     UNIQUE (store_id, name_key)
@@ -143,6 +145,12 @@ function migrateOldSingleStore() {
 }
 migrateOldSingleStore();
 createSchema();
+// Migrasi database yang sudah ada: tambah kolom nama tampilan bila belum ada.
+// Data lama tidak hilang; yang belum mengganti nama tampil memakai nama login.
+for (const col of ['display_name', 'leader_alias']) {
+  if (!tableColumns('users').includes(col))
+    db.exec(`ALTER TABLE users ADD COLUMN ${col} TEXT`);
+}
 
 // ---------- util ----------
 const now = () => Date.now();
@@ -163,6 +171,9 @@ const nameKey = (n) => String(n || '').trim().toLowerCase();
 const validName = (n) => typeof n === 'string' && n.trim().length >= 2 && n.trim().length <= 40;
 const validStoreName = (n) => typeof n === 'string' && n.trim().length >= 2 && n.trim().length <= 60;
 const validPass = (p) => typeof p === 'string' && p.length >= 4; // tanpa batas maksimum
+// Nama tampilan/alias: kosong = hapus (balik ke nama pilihan sendiri/login), maks 40.
+const cleanDisplayName = (n) => typeof n === 'string' ? n.trim().replace(/\s+/g, ' ') : null;
+const validDisplayName = (n) => { const c = cleanDisplayName(n); return c !== null && c.length <= 40; };
 const validDate = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
 const validTime = (t) => t === '' || /^([01]\d|2[0-3]):[0-5]\d$/.test(t || '');
 const validColor = (c) => /^#[0-9a-fA-F]{6}$/.test(c || '');
@@ -199,9 +210,23 @@ function sessionUser(req) {
   if (!row || row.status !== 'active') return null;
   return row;
 }
-const publicUser = (u) => ({ id: u.id, name: u.name, role: u.role, status: u.status, isMain: !!u.is_main });
+// Nama yang tampil tergantung siapa yang melihat:
+// - leader melihat karyawan lain dengan alias pilihan leader (bila ada);
+// - selain itu semua orang (termasuk crew lain dan dirinya sendiri)
+//   melihat nama tampilan pilihan user itu sendiri, atau nama login bila belum diganti.
+function effectiveName(u, viewer) {
+  if (viewer && viewer.role === 'leader' && viewer.id !== u.id && u.leader_alias) return u.leader_alias;
+  return u.display_name || u.name;
+}
+function publicUser(u, viewer) {
+  const out = { id: u.id, name: u.name, displayName: effectiveName(u, viewer),
+    ownDisplayName: u.display_name || '', role: u.role, status: u.status, isMain: !!u.is_main };
+  // Alias hanya dikirim ke leader toko itu, tidak ke crew.
+  if (viewer && viewer.role === 'leader') out.leaderAlias = u.leader_alias || '';
+  return out;
+}
 function publicMe(u) {
-  const me = publicUser(u);
+  const me = publicUser(u, u);
   me.store = { id: u.store_id, name: u.store_name };
   // Kode undangan hanya ditunjukkan ke leader toko itu.
   if (u.role === 'leader') me.store.inviteCode = formatCode(u.store_code);
@@ -355,7 +380,7 @@ async function api(req, res, url) {
     const to = url.searchParams.get('to');
     if (!validDate(from) || !validDate(to)) return err(res, 400, 'Tanggal tidak valid.');
     const users = db.prepare(
-      "SELECT id,name,role,status,is_main FROM users WHERE store_id=? AND status='active' ORDER BY is_main DESC, name COLLATE NOCASE")
+      "SELECT id,name,display_name,leader_alias,role,status,is_main FROM users WHERE store_id=? AND status='active' ORDER BY is_main DESC, name COLLATE NOCASE")
       .all(me.store_id);
     const shifts = db.prepare('SELECT * FROM shift_types WHERE store_id=? ORDER BY sort, id').all(me.store_id);
     const assignments = db.prepare(
@@ -363,7 +388,7 @@ async function api(req, res, url) {
       .all(me.store_id, from, to);
     const holidays = db.prepare('SELECT date FROM holidays WHERE store_id=? AND date>=? AND date<=?')
       .all(me.store_id, from, to).map(r => r.date);
-    return send(res, 200, { ok: true, me: publicMe(me), users: users.map(publicUser), shifts, assignments, holidays });
+    return send(res, 200, { ok: true, me: publicMe(me), users: users.map(u => publicUser(u, me)), shifts, assignments, holidays });
   }
 
   // atur jadwal satu sel (leader saja, karyawan & shift harus toko sendiri)
@@ -399,9 +424,9 @@ async function api(req, res, url) {
   if (p === '/api/users' && method === 'GET') {
     if (needLeader()) return;
     const rows = db.prepare(
-      "SELECT id,name,role,status,is_main FROM users WHERE store_id=? AND status IN ('active','pending') ORDER BY status, is_main DESC, name COLLATE NOCASE")
+      "SELECT id,name,display_name,leader_alias,role,status,is_main FROM users WHERE store_id=? AND status IN ('active','pending') ORDER BY status, is_main DESC, name COLLATE NOCASE")
       .all(me.store_id);
-    return send(res, 200, { ok: true, users: rows.map(publicUser),
+    return send(res, 200, { ok: true, users: rows.map(u => publicUser(u, me)),
       store: { name: me.store_name, inviteCode: formatCode(me.store_code) } });
   }
 
@@ -460,6 +485,21 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true });
   }
 
+  // leader mengganti nama tampilan karyawan menurut versinya (alias khusus leader).
+  // Hanya tampil di leader; crew itu sendiri dan crew lain tetap melihat
+  // nama tampilan pilihan crew tersebut. Kosong = hapus alias.
+  if (p === '/api/users/alias' && method === 'POST') {
+    if (needLeader()) return;
+    if (!validDisplayName(body.alias)) return err(res, 400, 'Nama tampilan maksimal 40 karakter.');
+    const u = db.prepare("SELECT * FROM users WHERE id=? AND store_id=? AND status IN ('active','pending')")
+      .get(body.userId, me.store_id);
+    if (!u) return err(res, 404, 'Karyawan tidak ditemukan di toko ini.');
+    if (u.id === me.id) return err(res, 400, 'Namamu sendiri diganti di menu Profil ya.');
+    const alias = cleanDisplayName(body.alias);
+    db.prepare('UPDATE users SET leader_alias=? WHERE id=?').run(alias || null, u.id);
+    return send(res, 200, { ok: true });
+  }
+
   // reset sandi karyawan oleh leader tokonya
   if (p === '/api/users/reset-password' && method === 'POST') {
     if (needLeader()) return;
@@ -500,6 +540,16 @@ async function api(req, res, url) {
     if (needLogin()) return;
     return send(res, 200, { ok: true,
       shifts: db.prepare('SELECT * FROM shift_types WHERE store_id=? ORDER BY sort,id').all(me.store_id) });
+  }
+
+  // ganti nama tampilan sendiri (nama login tetap untuk masuk).
+  // Kosong = hapus, balik tampil memakai nama login.
+  if (p === '/api/me/display-name' && method === 'POST') {
+    if (needLogin()) return;
+    if (!validDisplayName(body.displayName)) return err(res, 400, 'Nama tampilan maksimal 40 karakter.');
+    const dn = cleanDisplayName(body.displayName);
+    db.prepare('UPDATE users SET display_name=? WHERE id=?').run(dn || null, me.id);
+    return send(res, 200, { ok: true, displayName: dn || me.name });
   }
 
   // ganti sandi sendiri
@@ -607,7 +657,7 @@ const indexHtml = [
   "<script>",
   "const $ = (s, el=document) => el.querySelector(s);",
   "const app = $('#app');",
-  "let me = null, tab = 'jadwal', weekOffset = 0, board = null;",
+  "let me = null, tab = 'jadwal', weekOffset = 0, board = null, userList = [];",
   "",
   "async function api(path, body) {",
   "  const r = await fetch(path, body === undefined ? {} : {",
@@ -751,7 +801,7 @@ const indexHtml = [
   "",
   "// ---------- aplikasi ----------",
   "function enterApp(){",
-  "  $('#headerSub').textContent = `${me.store ? me.store.name + ' • ' : ''}${me.name} • ${me.role==='leader'?'Leader':'Crew'}`;",
+  "  $('#headerSub').textContent = `${me.store ? me.store.name + ' • ' : ''}` + (me.displayName||me.name) + ` • ${me.role==='leader'?'Leader':'Crew'}`;",
   "  $('#bottomNav').classList.remove('hidden');",
   "  document.querySelectorAll('#bottomNav button').forEach(b=>{",
   "    b.classList.toggle('active', b.dataset.tab===tab);",
@@ -794,13 +844,13 @@ const indexHtml = [
   "  });",
   "  html += `</tr>`;",
   "  board.users.forEach(u=>{",
-  "    html += `<tr><td class=\"name\"><span class=\"avatar\">${esc(u.name[0].toUpperCase())}</span><b>${esc(u.name)}</b><br><span class=\"muted\">${u.role==='leader'?'Leader':'Crew'}</span></td>`;",
+  "    html += `<tr><td class=\"name\"><span class=\"avatar\">${esc((u.displayName||u.name)[0].toUpperCase())}</span><b>${esc(u.displayName||u.name)}</b><br><span class=\"muted\">${u.role==='leader'?'Leader':'Crew'}</span></td>`;",
   "    days.forEach(d=>{",
   "      const ds=dateStr(d), s=shiftById[assign[u.id+'|'+ds]];",
   "      if (s) html += `<td class=\"${ds===todayStr?'today':''}\"><button class=\"cell filled\" style=\"background:${esc(s.color)}\"",
-  "        ${leader?`onclick=\"pickShift(${u.id},'${esc(u.name)}','${ds}')\"`: 'disabled'}>${esc(s.name)}${s.start_time?'<br>'+s.start_time.replace(':','.') : ''}</button></td>`;",
+  "        ${leader?`onclick=\"pickShift(${u.id},'${ds}')\"`: 'disabled'}>${esc(s.name)}${s.start_time?'<br>'+s.start_time.replace(':','.') : ''}</button></td>`;",
   "      else html += `<td class=\"${ds===todayStr?'today':''}\"><button class=\"cell\"",
-  "        ${leader?`onclick=\"pickShift(${u.id},'${esc(u.name)}','${ds}')\"`: 'disabled'}>+</button></td>`;",
+  "        ${leader?`onclick=\"pickShift(${u.id},'${ds}')\"`: 'disabled'}>+</button></td>`;",
   "    });",
   "    html += `</tr>`;",
   "  });",
@@ -818,7 +868,8 @@ const indexHtml = [
   "function closeSheet(){ $('#modal').classList.remove('open'); }",
   "$('#modal').addEventListener('click', e=>{ if(e.target.id==='modal') closeSheet(); });",
   "",
-  "function pickShift(userId, userName, date){",
+  "function pickShift(userId, date){",
+  "  const u = board.users.find(x=>x.id===userId); const userName = u ? (u.displayName||u.name) : '';",
   "  const d = new Date(date+'T00:00:00');",
   "  openSheet(`<h3>${esc(userName)} — ${DAYS[(d.getDay()+6)%7]} ${d.getDate()} ${MONTHS[d.getMonth()]}</h3>",
   "    ${board.shifts.map(s=>`<button class=\"shiftpick\" style=\"background:${esc(s.color)}\"",
@@ -838,7 +889,7 @@ const indexHtml = [
   "    return;",
   "  }",
   "  const data = await api('/api/users');",
-  "  const users = data.users;",
+  "  const users = data.users; userList = users;",
   "  const pending = users.filter(u=>u.status==='pending');",
   "  const active = users.filter(u=>u.status==='active');",
   "  let html = `<div class=\"card\"><h2>Kode undangan toko</h2>",
@@ -851,8 +902,9 @@ const indexHtml = [
   "    html += `<div class=\"card\"><h2>Permintaan masuk (${pending.length})</h2>",
   "      <p class=\"muted\">Mereka sudah daftar sendiri dan menunggu keputusanmu.</p>`;",
   "    pending.forEach(u=>{",
-  "      html += `<div class=\"rowitem\"><span class=\"avatar\">${esc(u.name[0].toUpperCase())}</span>",
-  "        <div class=\"grow\"><b>${esc(u.name)}</b></div>",
+  "      html += `<div class=\"rowitem\"><span class=\"avatar\">${esc((u.displayName||u.name)[0].toUpperCase())}</span>",
+  "        <div class=\"grow\"><b>${esc(u.displayName||u.name)}</b><br><span class=\"muted\">nama login: ${esc(u.name)}</span></div>",
+  "        <button class=\"btn small secondary\" onclick=\"renameAlias(${u.id})\">Ganti Nama Tampilan</button>",
   "        <button class=\"btn small\" onclick=\"approve(${u.id},'crew')\">Terima Crew</button>",
   "        <button class=\"btn small\" onclick=\"approve(${u.id},'leader')\">Terima Leader</button>",
   "        <button class=\"btn small danger\" onclick=\"approve(${u.id},'reject')\">Tolak</button></div>`;",
@@ -868,14 +920,15 @@ const indexHtml = [
   "    <button class=\"btn\" id=\"addUser\">+ Tambah Karyawan</button></div>`;",
   "  html += `<div class=\"card\"><h2>Karyawan aktif</h2>`;",
   "  active.forEach(u=>{",
-  "    html += `<div class=\"rowitem\"><span class=\"avatar\">${esc(u.name[0].toUpperCase())}</span>",
-  "      <div class=\"grow\"><b>${esc(u.name)}</b>${u.id===me.id?' <span class=\"muted\">(kamu)</span>':''}<br>",
+  "    html += `<div class=\"rowitem\"><span class=\"avatar\">${esc((u.displayName||u.name)[0].toUpperCase())}</span>",
+  "      <div class=\"grow\"><b>${esc(u.displayName||u.name)}</b>${u.id===me.id?' <span class=\"muted\">(kamu)</span>':''}<br><span class=\"muted\">nama login: ${esc(u.name)}</span><br>",
   "      <span class=\"muted\">${u.isMain?'Leader utama':u.role==='leader'?'Leader':'Crew'}</span></div>",
   "      <span class=\"pill ${u.role==='crew'?'crew':''}\">${u.role==='leader'?'Leader':'Crew'}</span>`;",
+  "    if (u.id!==me.id) html += `<button class=\"btn small secondary\" onclick=\"renameAlias(${u.id})\">Ganti Nama Tampilan</button>`;",
   "    if (!u.isMain && u.id!==me.id){",
   "      html += `<button class=\"btn small secondary\" onclick=\"setRole(${u.id},'${u.role==='leader'?'crew':'leader'}')\">${u.role==='leader'?'Jadikan Crew':'Jadikan Leader'}</button>",
-  "        <button class=\"btn small secondary\" onclick=\"resetPass(${u.id},'${esc(u.name)}')\">Reset Sandi</button>",
-  "        <button class=\"btn small danger\" onclick=\"kick(${u.id},'${esc(u.name)}')\">Kick</button>`;",
+  "        <button class=\"btn small secondary\" onclick=\"resetPass(${u.id})\">Reset Sandi</button>",
+  "        <button class=\"btn small danger\" onclick=\"kick(${u.id})\">Kick</button>`;",
   "    }",
   "    html += `</div>`;",
   "  });",
@@ -899,11 +952,13 @@ const indexHtml = [
   "  viewUsers();",
   "}",
   "async function setRole(id, role){ await api('/api/users/role', {userId:id, role}); viewUsers(); }",
-  "async function kick(id, name){",
+  "async function kick(id){",
+  "  const u=userList.find(x=>x.id===id); const name=u?(u.displayName||u.name):'';",
   "  if (!confirm(`Kick ${name}? Dia tidak bisa masuk lagi dan hilang dari jadwal.`)) return;",
   "  await api('/api/users/kick', {userId:id}); viewUsers();",
   "}",
-  "function resetPass(id, name){",
+  "function resetPass(id){",
+  "  const u=userList.find(x=>x.id===id); const name=u?(u.displayName||u.name):'';",
   "  openSheet(`<h3>Reset sandi ${esc(name)}</h3>",
   "    ${passField('rp','Sandi baru (minimal 4 karakter)')}",
   "    <div class=\"error\" id=\"err\"></div>",
@@ -912,6 +967,20 @@ const indexHtml = [
   "}",
   "async function doResetPass(id){",
   "  try{ await api('/api/users/reset-password', {userId:id, password:$('#rp').value}); closeSheet(); alert('Sandi berhasil direset.'); }",
+  "  catch(e){ showError(e); }",
+  "}",
+  "function renameAlias(id){",
+  "  const u=userList.find(x=>x.id===id); if(!u) return;",
+  "  openSheet(`<h3>Ganti nama tampilan</h3>",
+  "    <p class=\"muted\">Nama ini hanya tampil di kamu sebagai leader. ${esc(u.name)} tetap melihat nama pilihannya sendiri, crew lain juga melihat nama pilihannya.</p>",
+  "    <label>Nama tampilan versi leader</label><input id=\"aliasName\" maxlength=\"40\" value=\"${esc(u.leaderAlias||'')}\" placeholder=\"${esc(u.ownDisplayName||u.name)}\">",
+  "    <p class=\"muted\" style=\"margin-top:8px\">Kosongkan lalu simpan untuk menghapus dan kembali ke nama pilihannya.</p>",
+  "    <div class=\"error\" id=\"err\"></div>",
+  "    <button class=\"btn\" onclick=\"doRenameAlias(${id})\">Simpan</button>",
+  "    <button class=\"btn secondary\" onclick=\"closeSheet()\">Batal</button>`);",
+  "}",
+  "async function doRenameAlias(id){",
+  "  try{ await api('/api/users/alias', {userId:id, alias:$('#aliasName').value}); closeSheet(); viewUsers(); }",
   "  catch(e){ showError(e); }",
   "}",
   "",
@@ -959,14 +1028,25 @@ const indexHtml = [
   "// ---------- profil ----------",
   "function viewProfile(){",
   "  app.innerHTML = `<div class=\"card\"><h2>Profil</h2>",
-  "    <div class=\"rowitem\"><span class=\"avatar\">${esc(me.name[0].toUpperCase())}</span>",
-  "    <div class=\"grow\"><b>${esc(me.name)}</b><br><span class=\"muted\">${me.isMain?'Leader utama':me.role==='leader'?'Leader':'Crew'}${me.store?' • '+esc(me.store.name):''}</span></div></div>",
+  "    <div class=\"rowitem\"><span class=\"avatar\">${esc((me.displayName||me.name)[0].toUpperCase())}</span>",
+  "    <div class=\"grow\"><b>${esc(me.displayName||me.name)}</b><br><span class=\"muted\">${me.isMain?'Leader utama':me.role==='leader'?'Leader':'Crew'}${me.store?' • '+esc(me.store.name):''}<br>nama login: ${esc(me.name)}</span></div></div>",
+  "    <label>Nama tampilan saya</label><input id=\"myDisplayName\" maxlength=\"40\" value=\"${esc(me.ownDisplayName||'')}\" placeholder=\"${esc(me.name)}\">",
+  "    <p class=\"muted\" style=\"margin-top:8px\">Nama ini yang tampil di jadwal. Nama login tetap dipakai untuk masuk. Kosongkan untuk kembali memakai nama login.</p>",
+  "    <div class=\"error\" id=\"errName\"></div><div class=\"okmsg\" id=\"okName\"></div>",
+  "    <button class=\"btn secondary\" id=\"saveDisplayName\">Simpan Nama Tampilan</button>",
   "    ${me.store && me.store.inviteCode ? `<p class=\"muted\">Kode undangan tokomu:</p><div class=\"codebox\">${esc(me.store.inviteCode)}</div>` : ''}",
   "    ${passField('oldPass','Sandi lama')}",
   "    ${passField('newPass2','Sandi baru (minimal 4 karakter, tanpa batas)')}",
   "    <div class=\"error\" id=\"err\"></div><div class=\"okmsg\" id=\"ok\"></div>",
   "    <button class=\"btn\" id=\"changePass\">Ganti Sandi</button>",
   "    <button class=\"btn danger\" id=\"logout\">Keluar</button></div>`;",
+  "  $('#saveDisplayName').onclick = async ()=>{",
+  "    try{",
+  "      const r = await api('/api/me/display-name', {displayName:$('#myDisplayName').value});",
+  "      me.ownDisplayName = $('#myDisplayName').value.trim(); me.displayName = r.displayName;",
+  "      enterApp(); alert('Nama tampilan tersimpan.');",
+  "    }catch(e){ $('#errName').textContent=e.message; }",
+  "  };",
   "  $('#changePass').onclick = async ()=>{",
   "    try{",
   "      await api('/api/me/password', {oldPassword:$('#oldPass').value, newPassword:$('#newPass2').value});",
