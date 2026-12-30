@@ -83,6 +83,21 @@ function createSchema() {
     date TEXT NOT NULL,
     PRIMARY KEY (store_id, date)
   );
+  CREATE TABLE IF NOT EXISTS swap_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL,
+    requester_id INTEGER NOT NULL,
+    target_id INTEGER NOT NULL,
+    requester_date TEXT NOT NULL,                -- tanggal shift pengaju
+    target_date TEXT NOT NULL,                   -- tanggal shift karyawan tujuan
+    requester_shift_id INTEGER NOT NULL,         -- shift pengaju saat diajukan
+    target_shift_id INTEGER NOT NULL,            -- shift tujuan saat diajukan
+    status TEXT NOT NULL DEFAULT 'waiting_target',
+    -- waiting_target | waiting_leader | approved |
+    -- rejected_target | rejected_leader | cancelled
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS login_attempts (
     key TEXT PRIMARY KEY,
     fails INTEGER NOT NULL DEFAULT 0,
@@ -232,6 +247,49 @@ function publicMe(u) {
   if (u.role === 'leader') me.store.inviteCode = formatCode(u.store_code);
   return me;
 }
+
+// ---------- tukar shift ----------
+const validRealDate = (d) => {
+  if (!validDate(d)) return false;
+  const dt = new Date(d + 'T00:00:00Z');
+  return !isNaN(dt) && dt.toISOString().slice(0, 10) === d;
+};
+const SWAP_PENDING = ['waiting_target', 'waiting_leader'];
+function swapRow(id, storeId) {
+  return db.prepare(
+    `SELECT sw.*,
+       ru.name AS r_name, ru.display_name AS r_display, ru.leader_alias AS r_alias, ru.status AS r_status,
+       tu.name AS t_name, tu.display_name AS t_display, tu.leader_alias AS t_alias, tu.status AS t_status,
+       rs.name AS r_shift_name, rs.start_time AS r_shift_start, rs.color AS r_shift_color,
+       ts.name AS t_shift_name, ts.start_time AS t_shift_start, ts.color AS t_shift_color
+     FROM swap_requests sw
+     JOIN users ru ON ru.id=sw.requester_id
+     JOIN users tu ON tu.id=sw.target_id
+     LEFT JOIN shift_types rs ON rs.id=sw.requester_shift_id
+     LEFT JOIN shift_types ts ON ts.id=sw.target_shift_id
+     WHERE sw.id=? AND sw.store_id=?`).get(id, storeId) || null;
+}
+function publicSwap(sw, viewer) {
+  const rUser = { id: sw.requester_id, name: sw.r_name, display_name: sw.r_display, leader_alias: sw.r_alias };
+  const tUser = { id: sw.target_id, name: sw.t_name, display_name: sw.t_display, leader_alias: sw.t_alias };
+  return {
+    id: sw.id, status: sw.status,
+    requester: { id: sw.requester_id, displayName: effectiveName(rUser, viewer) },
+    target: { id: sw.target_id, displayName: effectiveName(tUser, viewer) },
+    requesterDate: sw.requester_date, targetDate: sw.target_date,
+    requesterShift: { name: sw.r_shift_name || '(shift dihapus)', startTime: sw.r_shift_start || '', color: sw.r_shift_color || '#6b7280' },
+    targetShift: { name: sw.t_shift_name || '(shift dihapus)', startTime: sw.t_shift_start || '', color: sw.t_shift_color || '#6b7280' },
+    isMine: sw.requester_id === viewer.id,
+    isTarget: sw.target_id === viewer.id,
+    canTargetDecide: sw.status === 'waiting_target' && sw.target_id === viewer.id,
+    canLeaderDecide: sw.status === 'waiting_leader' && viewer.role === 'leader',
+    canCancel: SWAP_PENDING.includes(sw.status) && sw.requester_id === viewer.id,
+    createdAt: sw.created_at,
+  };
+}
+const assignmentOf = (storeId, userId, date) =>
+  db.prepare('SELECT shift_id FROM assignments WHERE store_id=? AND user_id=? AND date=?')
+    .get(storeId, userId, date) || null;
 
 function send(res, code, obj, extraHeaders) {
   const body = JSON.stringify(obj);
@@ -482,6 +540,9 @@ async function api(req, res, url) {
     if (u.is_main) return err(res, 403, 'Leader utama tidak bisa di-kick.');
     db.prepare("UPDATE users SET status='kicked' WHERE id=?").run(u.id);
     db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);
+    db.prepare(`UPDATE swap_requests SET status='cancelled', updated_at=?
+                WHERE store_id=? AND status IN ('waiting_target','waiting_leader')
+                  AND (requester_id=? OR target_id=?)`).run(now(), me.store_id, u.id, u.id);
     return send(res, 200, { ok: true });
   }
 
@@ -562,6 +623,127 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true });
   }
 
+  // ---------- tukar shift ----------
+  // daftar permintaan + pilihan untuk formulir ajukan.
+  // Leader melihat semua permintaan tokonya (untuk persetujuan akhir);
+  // crew hanya yang melibatkan dirinya (sebagai pengaju atau tujuan).
+  if (p === '/api/swaps' && method === 'GET') {
+    if (needLogin()) return;
+    const rows = me.role === 'leader'
+      ? db.prepare('SELECT id FROM swap_requests WHERE store_id=? ORDER BY id DESC LIMIT 100').all(me.store_id)
+      : db.prepare(`SELECT id FROM swap_requests WHERE store_id=?
+                    AND (requester_id=? OR target_id=?) ORDER BY id DESC LIMIT 100`)
+          .all(me.store_id, me.id, me.id);
+    const swaps = rows.map(r => publicSwap(swapRow(r.id, me.store_id), me));
+    // pilihan formulir: jadwal terjadwal (7 hari ke belakang s.d. 90 hari ke depan)
+    const colleagues = db.prepare(
+      "SELECT id,name,display_name,leader_alias,role FROM users WHERE store_id=? AND status='active' AND id<>? ORDER BY name COLLATE NOCASE")
+      .all(me.store_id, me.id)
+      .map(u => ({ id: u.id, displayName: effectiveName(u, me), role: u.role }));
+    const sched = db.prepare(
+      `SELECT a.user_id, a.date, s.name AS shift_name, s.start_time, s.color
+       FROM assignments a JOIN shift_types s ON s.id=a.shift_id
+       WHERE a.store_id=? AND a.date>=date('now','-7 days') AND a.date<=date('now','+90 days')
+       ORDER BY a.date`).all(me.store_id);
+    const byUser = {};
+    for (const a of sched) (byUser[a.user_id] ||= []).push(
+      { date: a.date, shiftName: a.shift_name, startTime: a.start_time, color: a.color });
+    return send(res, 200, { ok: true, swaps,
+      myAssignments: byUser[me.id] || [],
+      colleagues: colleagues.map(c => ({ ...c, assignments: byUser[c.id] || [] })) });
+  }
+
+  // ajukan tukar: shift saya di tanggal A <-> shift teman di tanggal B
+  // (boleh tanggal sama atau beda hari). Lalu menunggu teman setuju.
+  if (p === '/api/swaps/create' && method === 'POST') {
+    if (needLogin()) return;
+    if (!validRealDate(body.myDate) || !validRealDate(body.targetDate))
+      return err(res, 400, 'Tanggal tidak valid.');
+    if (Number(body.targetUserId) === me.id)
+      return err(res, 400, 'Tidak bisa tukar shift dengan diri sendiri.');
+    const target = db.prepare("SELECT id FROM users WHERE id=? AND store_id=? AND status='active'")
+      .get(body.targetUserId, me.store_id);
+    if (!target) return err(res, 404, 'Karyawan tujuan tidak ditemukan di toko ini.');
+    const mine = assignmentOf(me.store_id, me.id, body.myDate);
+    if (!mine) return err(res, 400, 'Tanggal pilihanmu belum ada shift terjadwal. Pilih tanggal yang sudah ada shift-nya.');
+    const theirs = assignmentOf(me.store_id, target.id, body.targetDate);
+    if (!theirs) return err(res, 400, 'Tanggal pilihan temanmu belum ada shift terjadwal. Pilih tanggal yang sudah ada shift-nya.');
+    const dup = db.prepare(
+      `SELECT id FROM swap_requests WHERE store_id=?
+         AND status IN ('waiting_target','waiting_leader')
+         AND ((requester_id=? AND target_id=? AND requester_date=? AND target_date=?)
+           OR (requester_id=? AND target_id=? AND requester_date=? AND target_date=?))`)
+      .get(me.store_id, me.id, target.id, body.myDate, body.targetDate,
+           target.id, me.id, body.targetDate, body.myDate);
+    if (dup) return err(res, 409, 'Permintaan tukar yang sama masih menunggu. Tunggu selesai atau batalkan dulu yang lama.');
+    const info = db.prepare(
+      `INSERT INTO swap_requests (store_id,requester_id,target_id,requester_date,target_date,
+         requester_shift_id,target_shift_id,status,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,?,'waiting_target',?,?)`)
+      .run(me.store_id, me.id, target.id, body.myDate, body.targetDate,
+           mine.shift_id, theirs.shift_id, now(), now());
+    return send(res, 200, { ok: true, swap: publicSwap(swapRow(Number(info.lastInsertRowid), me.store_id), me) });
+  }
+
+  // tahap 1: karyawan tujuan setuju / tolak
+  if (p === '/api/swaps/target-decision' && method === 'POST') {
+    if (needLogin()) return;
+    const sw = swapRow(body.swapId, me.store_id);
+    if (!sw) return err(res, 404, 'Permintaan tukar tidak ditemukan di toko ini.');
+    if (sw.target_id !== me.id)
+      return err(res, 403, 'Hanya karyawan tujuan yang bisa menjawab permintaan ini.');
+    if (sw.status !== 'waiting_target')
+      return err(res, 409, 'Permintaan ini sudah tidak menunggu jawabanmu.');
+    const next = body.decision === 'approve' ? 'waiting_leader' : 'rejected_target';
+    db.prepare('UPDATE swap_requests SET status=?, updated_at=? WHERE id=?').run(next, now(), sw.id);
+    return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
+  }
+
+  // tahap 2: persetujuan akhir leader toko itu.
+  // Jadwal dicek ulang: kalau sudah berubah/dihapus sejak diajukan,
+  // persetujuan gagal dan tidak ada yang tertukar.
+  if (p === '/api/swaps/leader-decision' && method === 'POST') {
+    if (needLeader()) return;
+    const sw = swapRow(body.swapId, me.store_id);
+    if (!sw) return err(res, 404, 'Permintaan tukar tidak ditemukan di toko ini.');
+    if (sw.status !== 'waiting_leader')
+      return err(res, 409, 'Permintaan ini belum/tidak lagi menunggu persetujuan leader.');
+    if (body.decision !== 'approve') {
+      db.prepare("UPDATE swap_requests SET status='rejected_leader', updated_at=? WHERE id=?").run(now(), sw.id);
+      return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
+    }
+    if (sw.r_status !== 'active' || sw.t_status !== 'active')
+      return err(res, 409, 'Salah satu karyawan sudah tidak aktif. Tukar shift tidak bisa disetujui.');
+    const mineNow = assignmentOf(me.store_id, sw.requester_id, sw.requester_date);
+    const theirsNow = assignmentOf(me.store_id, sw.target_id, sw.target_date);
+    if (!mineNow || mineNow.shift_id !== sw.requester_shift_id ||
+        !theirsNow || theirsNow.shift_id !== sw.target_shift_id)
+      return err(res, 409, 'Jadwal sudah berubah sejak permintaan diajukan, jadi tukar ini tidak bisa disetujui. Minta pengaju mengajukan ulang.');
+    db.exec('BEGIN');
+    try {
+      db.prepare('UPDATE assignments SET shift_id=? WHERE store_id=? AND user_id=? AND date=?')
+        .run(sw.target_shift_id, me.store_id, sw.requester_id, sw.requester_date);
+      db.prepare('UPDATE assignments SET shift_id=? WHERE store_id=? AND user_id=? AND date=?')
+        .run(sw.requester_shift_id, me.store_id, sw.target_id, sw.target_date);
+      db.prepare("UPDATE swap_requests SET status='approved', updated_at=? WHERE id=?").run(now(), sw.id);
+      db.exec('COMMIT');
+    } catch (e) { db.exec('ROLLBACK'); throw e; }
+    return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
+  }
+
+  // pengaju membatalkan permintaannya selama belum selesai
+  if (p === '/api/swaps/cancel' && method === 'POST') {
+    if (needLogin()) return;
+    const sw = swapRow(body.swapId, me.store_id);
+    if (!sw) return err(res, 404, 'Permintaan tukar tidak ditemukan di toko ini.');
+    if (sw.requester_id !== me.id)
+      return err(res, 403, 'Hanya pengaju yang bisa membatalkan permintaan ini.');
+    if (!SWAP_PENDING.includes(sw.status))
+      return err(res, 409, 'Permintaan ini sudah selesai, tidak bisa dibatalkan.');
+    db.prepare("UPDATE swap_requests SET status='cancelled', updated_at=? WHERE id=?").run(now(), sw.id);
+    return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
+  }
+
   return err(res, 404, 'Tidak ditemukan.');
 }
 
@@ -618,6 +800,10 @@ const indexHtml = [
   "  .grow{flex:1;min-width:140px}",
   "  .pill{font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;background:#134e4a;color:#5eead4}",
   "  .pill.crew{background:#1e3a5f;color:#93c5fd}",
+  "  .pill.wait{background:#713f12;color:#fde68a}",
+  "  .pill.ok{background:#14532d;color:#86efac}",
+  "  .pill.no{background:#450a0a;color:#fca5a5}",
+  "  .swapline{line-height:1.5}",
   "  nav{position:fixed;left:0;right:0;bottom:0;background:#0e1a16;border-top:1px solid #22362e;display:flex;z-index:10}",
   "  nav button{flex:1;background:none;border:none;color:#8aa79a;padding:10px 0 14px;font-size:13px;cursor:pointer}",
   "  nav button .ico{display:block;font-size:22px;margin-bottom:2px}",
@@ -657,7 +843,7 @@ const indexHtml = [
   "<script>",
   "const $ = (s, el=document) => el.querySelector(s);",
   "const app = $('#app');",
-  "let me = null, tab = 'jadwal', weekOffset = 0, board = null, userList = [];",
+  "let me = null, tab = 'jadwal', weekOffset = 0, board = null, userList = [], swapData = null;",
   "",
   "async function api(path, body) {",
   "  const r = await fetch(path, body === undefined ? {} : {",
@@ -824,6 +1010,7 @@ const indexHtml = [
   "  $('#weekRange').textContent =",
   "    `${days[0].getDate()} ${MONTHS[days[0].getMonth()].slice(0,3)} – ${days[6].getDate()} ${MONTHS[days[6].getMonth()]} ${days[6].getFullYear()}`;",
   "  board = await api(`/api/board?from=${from}&to=${to}`);",
+  "  swapData = await api('/api/swaps').catch(()=>null);",
   "  me = board.me;",
   "  const shiftById = Object.fromEntries(board.shifts.map(s=>[s.id,s]));",
   "  const assign = {};",
@@ -858,7 +1045,9 @@ const indexHtml = [
   "  html += leader",
   "    ? `<p class=\"muted\" style=\"margin-top:12px\">Ketuk sel untuk ganti shift atau libur. Ketuk tanggal di atas untuk menandai libur toko.</p>`",
   "    : `<p class=\"muted\" style=\"margin-top:12px\">Kamu bisa melihat jadwal di sini. Yang mengatur jadwal adalah leader.</p>`;",
+  "  html += swapHtml();",
   "  app.innerHTML = html;",
+  "  initSwapForm();",
   "}",
   "async function toggleHoliday(date, on){",
   "  if (!confirm(on ? 'Hapus tanda libur toko tanggal ini?' : 'Tandai tanggal ini sebagai libur toko?')) return;",
@@ -880,6 +1069,94 @@ const indexHtml = [
   "async function setShift(userId, date, shiftId){",
   "  await api('/api/assignment', {userId, date, shiftId});",
   "  closeSheet(); viewBoard();",
+  "}",
+  "",
+  "",
+  "// ---------- tukar shift ----------",
+  "function fmtLongDate(ds){",
+  "  const d = new Date(ds+'T00:00:00');",
+  "  return `${DAYS[(d.getDay()+6)%7]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;",
+  "}",
+  "function swapStatusPill(status){",
+  "  const map = { waiting_target:['Menunggu teman','wait'], waiting_leader:['Menunggu leader','wait'],",
+  "    approved:['Disetujui','ok'], rejected_target:['Ditolak teman','no'],",
+  "    rejected_leader:['Ditolak leader','no'], cancelled:['Dibatalkan','no'] };",
+  "  const m = map[status] || [status,''];",
+  "  return `<span class=\"pill ${m[1]}\">${m[0]}</span>`;",
+  "}",
+  "function swapBadge(s){",
+  "  return `<span class=\"badge\" style=\"background:${esc(s.color)}\">${esc(s.name)}${s.startTime?' '+s.startTime.replace(':','.') : ''}</span>`;",
+  "}",
+  "function swapRowHtml(sw){",
+  "  let buttons = '';",
+  "  if (sw.canTargetDecide) buttons += `<button class=\"btn small\" onclick=\"swapTargetDecision(${sw.id},'approve')\">Setuju</button>",
+  "    <button class=\"btn small danger\" onclick=\"swapTargetDecision(${sw.id},'reject')\">Tolak</button>`;",
+  "  if (sw.canLeaderDecide) buttons += `<button class=\"btn small\" onclick=\"swapLeaderDecision(${sw.id},'approve')\">Setujui (Leader)</button>",
+  "    <button class=\"btn small danger\" onclick=\"swapLeaderDecision(${sw.id},'reject')\">Tolak (Leader)</button>`;",
+  "  if (sw.canCancel) buttons += `<button class=\"btn small secondary\" onclick=\"swapCancel(${sw.id})\">Batalkan</button>`;",
+  "  return `<div class=\"rowitem\"><div class=\"grow swapline\">",
+  "    <b>${esc(sw.requester.displayName)}</b> ${swapBadge(sw.requesterShift)} ${fmtLongDate(sw.requesterDate)}<br>",
+  "    ⇄ <b>${esc(sw.target.displayName)}</b> ${swapBadge(sw.targetShift)} ${fmtLongDate(sw.targetDate)}<br>",
+  "    ${swapStatusPill(sw.status)}</div>${buttons}</div>`;",
+  "}",
+  "function swapHtml(){",
+  "  if (!swapData) return '';",
+  "  const mine = swapData.myAssignments, cols = swapData.colleagues.filter(c=>c.assignments.length);",
+  "  let html = `<div class=\"card\" style=\"margin-top:14px\"><h2>Tukar Shift</h2>",
+  "    <p class=\"muted\">Ajukan tukar shift dengan teman: temanmu setuju dulu, lalu leader memberi persetujuan akhir. Jadwal tertukar otomatis kalau leader menyetujui.</p>`;",
+  "  if (mine.length && cols.length){",
+  "    html += `<label>Shift kamu yang mau ditukar</label><select id=\"swapMyDate\">",
+  "      ${mine.map(a=>`<option value=\"${a.date}\">${fmtLongDate(a.date)} — ${esc(a.shiftName)}${a.startTime?' '+a.startTime.replace(':','.') : ''}</option>`).join('')}</select>",
+  "      <label>Tukar dengan</label><select id=\"swapTarget\">",
+  "      ${cols.map(c=>`<option value=\"${c.id}\">${esc(c.displayName)}</option>`).join('')}</select>",
+  "      <label>Shift teman yang kamu ambil</label><select id=\"swapTargetDate\"></select>",
+  "      <div class=\"error\" id=\"swapErr\"></div>",
+  "      <button class=\"btn\" id=\"swapSubmit\">Ajukan Tukar Shift</button>`;",
+  "  } else {",
+  "    html += `<p class=\"muted\" style=\"margin-top:10px\">Belum bisa mengajukan: kamu dan temanmu harus sama-sama sudah punya shift terjadwal dulu.</p>`;",
+  "  }",
+  "  const incoming = swapData.swaps.filter(sw=>sw.canTargetDecide);",
+  "  if (incoming.length) html += `<h2 style=\"margin-top:18px\">Permintaan tukar untukmu (${incoming.length})</h2>` + incoming.map(swapRowHtml).join('');",
+  "  const forLeader = swapData.swaps.filter(sw=>sw.canLeaderDecide);",
+  "  if (forLeader.length) html += `<h2 style=\"margin-top:18px\">Menunggu persetujuan leader (${forLeader.length})</h2>` + forLeader.map(swapRowHtml).join('');",
+  "  const shown = new Set([...incoming, ...forLeader].map(sw=>sw.id));",
+  "  const rest = swapData.swaps.filter(sw=>!shown.has(sw.id));",
+  "  if (rest.length) html += `<h2 style=\"margin-top:18px\">Status tukar shift</h2>` + rest.map(swapRowHtml).join('');",
+  "  if (!swapData.swaps.length) html += `<p class=\"muted\" style=\"margin-top:10px\">Belum ada permintaan tukar shift.</p>`;",
+  "  html += `</div>`;",
+  "  return html;",
+  "}",
+  "function fillSwapTargetDates(){",
+  "  const sel = $('#swapTargetDate'); if (!sel || !swapData) return;",
+  "  const c = swapData.colleagues.find(x=>x.id===Number($('#swapTarget').value));",
+  "  sel.innerHTML = (c ? c.assignments : []).map(a=>",
+  "    `<option value=\"${a.date}\">${fmtLongDate(a.date)} — ${esc(a.shiftName)}${a.startTime?' '+a.startTime.replace(':','.') : ''}</option>`).join('');",
+  "}",
+  "function initSwapForm(){",
+  "  const t = $('#swapTarget'); if (!t) return;",
+  "  t.onchange = fillSwapTargetDates; fillSwapTargetDates();",
+  "  $('#swapSubmit').onclick = async ()=>{",
+  "    try{",
+  "      await api('/api/swaps/create', { targetUserId:Number(t.value),",
+  "        myDate:$('#swapMyDate').value, targetDate:$('#swapTargetDate').value });",
+  "      alert('Permintaan tukar terkirim. Menunggu temanmu setuju.'); viewBoard();",
+  "    }catch(e){ $('#swapErr').textContent = e.message; }",
+  "  };",
+  "}",
+  "async function swapTargetDecision(id, decision){",
+  "  if (decision==='reject' && !confirm('Tolak permintaan tukar ini?')) return;",
+  "  try{ await api('/api/swaps/target-decision', {swapId:id, decision}); viewBoard(); }",
+  "  catch(e){ alert(e.message); }",
+  "}",
+  "async function swapLeaderDecision(id, decision){",
+  "  if (!confirm(decision==='approve' ? 'Setujui tukar ini? Jadwal keduanya langsung tertukar.' : 'Tolak tukar ini?')) return;",
+  "  try{ await api('/api/swaps/leader-decision', {swapId:id, decision}); viewBoard(); }",
+  "  catch(e){ alert(e.message); viewBoard(); }",
+  "}",
+  "async function swapCancel(id){",
+  "  if (!confirm('Batalkan permintaan tukar ini?')) return;",
+  "  try{ await api('/api/swaps/cancel', {swapId:id}); viewBoard(); }",
+  "  catch(e){ alert(e.message); }",
   "}",
   "",
   "// ---------- karyawan ----------",
