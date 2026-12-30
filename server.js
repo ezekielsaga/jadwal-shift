@@ -57,6 +57,7 @@ function createSchema() {
     theme_photo BLOB,                           -- foto latar tema milik user sendiri
     theme_photo_type TEXT,
     theme_photo_at INTEGER,
+    notif_sound INTEGER NOT NULL DEFAULT 1,  -- suara notifikasi pilihan user
     is_main INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     UNIQUE (store_id, name_key)
@@ -101,6 +102,56 @@ function createSchema() {
     -- rejected_target | rejected_leader | cancelled
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    tab TEXT NOT NULL DEFAULT 'jadwal',
+    dedupe_key TEXT,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_notif_dedupe
+    ON notifications(user_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS schedule_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    date TEXT NOT NULL,
+    kind TEXT NOT NULL,              -- libur | shift | catatan
+    shift_id INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending | done | rejected
+    decided_by INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS password_recovery (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    code_hash TEXT NOT NULL,         -- hash untuk verifikasi
+    code_enc TEXT NOT NULL,          -- salinan terenkripsi hanya untuk ditampilkan ke co-leader
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
   );
   CREATE TABLE IF NOT EXISTS login_attempts (
     key TEXT PRIMARY KEY,
@@ -173,6 +224,9 @@ for (const col of ['display_name', 'leader_alias']) {
 // Kolom tema tampilan per user; akun lama mulai dari tema gelap.
 if (!tableColumns('users').includes('theme'))
   db.exec("ALTER TABLE users ADD COLUMN theme TEXT NOT NULL DEFAULT 'gelap'");
+// Kolom suara notifikasi per user; akun lama mulai menyala.
+if (!tableColumns('users').includes('notif_sound'))
+  db.exec('ALTER TABLE users ADD COLUMN notif_sound INTEGER NOT NULL DEFAULT 1');
 // Kolom foto tema per user; akun lama tanpa foto tetap normal.
 for (const [col, type] of [['theme_photo','BLOB'],['theme_photo_type','TEXT'],['theme_photo_at','INTEGER']]) {
   if (!tableColumns('users').includes(col))
@@ -250,7 +304,7 @@ function sessionUser(req) {
   if (!m) return null;
   const row = db.prepare(
     `SELECT u.id, u.store_id, u.name, u.name_key, u.pass_hash, u.role, u.status,
-            u.display_name, u.leader_alias, u.theme, u.theme_photo_type, u.theme_photo_at,
+            u.display_name, u.leader_alias, u.theme, u.theme_photo_type, u.theme_photo_at, u.notif_sound,
             u.is_main, u.created_at, s.name AS store_name, s.invite_code AS store_code
      FROM sessions se JOIN users u ON u.id=se.user_id JOIN stores s ON s.id=u.store_id
      WHERE se.token_hash=? AND se.expires_at>?`).get(sha256(m[1]), now());
@@ -278,11 +332,215 @@ function publicMe(u) {
   me.hasPhotoTheme = !!u.theme_photo_type;
   me.photoThemeAt = u.theme_photo_at || 0;
   me.swapBadge = swapActionCount(u);
+  me.notifSound = u.notif_sound !== 0;
+  me.notifBadge = unreadNotifCount(u);
+  me.leaderCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE store_id=? AND role='leader' AND status='active'").get(u.store_id).n;
+  me.scheduleReminder = u.role === 'leader' ? scheduleReminderInfo(u) : null;
   me.store = { id: u.store_id, name: u.store_name };
   // Kode undangan hanya ditunjukkan ke leader toko itu.
   if (u.role === 'leader') me.store.inviteCode = formatCode(u.store_code);
   return me;
 }
+
+
+// ---------- notifikasi + Web Push ----------
+// Notifikasi tersimpan per user (daftar + badge belum dibaca) dan dikirim
+// juga sebagai Web Push (VAPID, RFC 8291 aes128gcm) ke HP yang sudah
+// mengizinkan, tanpa dependensi npm dan tanpa layanan berbayar.
+function unreadNotifCount(u) {
+  if (!u) return 0;
+  const row = db.prepare('SELECT COUNT(*) AS n FROM notifications WHERE user_id=? AND is_read=0').get(u.id);
+  return row ? row.n : 0;
+}
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+const fromB64url = (str) => Buffer.from(String(str || ''), 'base64url');
+function appSetting(key) {
+  const row = db.prepare('SELECT value FROM app_settings WHERE key=?').get(key);
+  return row ? row.value : null;
+}
+function setAppSetting(key, value) {
+  db.prepare(`INSERT INTO app_settings (key,value) VALUES (?,?)
+              ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, value);
+}
+// Kunci VAPID dibuat sekali oleh server dan disimpan di database.
+function vapidKeys() {
+  const saved = appSetting('vapid_keys');
+  if (saved) { try { return JSON.parse(saved); } catch {} }
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const pubJwk = publicKey.export({ format: 'jwk' });
+  const privJwk = privateKey.export({ format: 'jwk' });
+  const rawPub = Buffer.concat([Buffer.from([4]), fromB64url(pubJwk.x), fromB64url(pubJwk.y)]);
+  const keys = { publicKey: b64url(rawPub), privateJwk: privJwk };
+  setAppSetting('vapid_keys', JSON.stringify(keys));
+  return keys;
+}
+function vapidJwt(endpoint) {
+  const keys = vapidKeys();
+  const aud = new URL(endpoint).origin;
+  const header = b64url(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const payload = b64url(JSON.stringify({
+    aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    sub: 'https://jadwal-shift-production.up.railway.app',
+  }));
+  const data = `${header}.${payload}`;
+  const keyObj = crypto.createPrivateKey({ key: keys.privateJwk, format: 'jwk' });
+  const sig = crypto.sign('sha256', Buffer.from(data), { key: keyObj, dsaEncoding: 'ieee-p1363' });
+  return { jwt: `${data}.${b64url(sig)}`, publicKey: keys.publicKey };
+}
+// Enkripsi payload push aes128gcm (RFC 8291) memakai crypto bawaan Node.
+function encryptPushPayload(sub, plaintext) {
+  const uaPublic = fromB64url(sub.p256dh);
+  const authSecret = fromB64url(sub.auth);
+  const ecdh = crypto.createECDH('prime256v1');
+  const asPublic = ecdh.generateKeys();
+  const shared = ecdh.computeSecret(uaPublic);
+  const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0'), uaPublic, asPublic]);
+  const ikm = Buffer.from(crypto.hkdfSync('sha256', shared, authSecret, keyInfo, 32));
+  const salt = crypto.randomBytes(16);
+  const cek = Buffer.from(crypto.hkdfSync('sha256', ikm, salt,
+    Buffer.from('Content-Encoding: aes128gcm\0'), 16));
+  const nonce = Buffer.from(crypto.hkdfSync('sha256', ikm, salt,
+    Buffer.from('Content-Encoding: nonce\0'), 12));
+  const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const padded = Buffer.concat([Buffer.from(plaintext), Buffer.from([2])]);
+  const ciphertext = Buffer.concat([cipher.update(padded), cipher.final(), cipher.getAuthTag()]);
+  const rs = Buffer.alloc(4); rs.writeUInt32BE(4096);
+  return Buffer.concat([salt, rs, Buffer.from([asPublic.length]), asPublic, ciphertext]);
+}
+function sendPushToUser(userId, payloadObj) {
+  let subs = [];
+  try { subs = db.prepare('SELECT * FROM push_subscriptions WHERE user_id=?').all(userId); } catch { return; }
+  for (const sub of subs) {
+    try {
+      const { jwt, publicKey } = vapidJwt(sub.endpoint);
+      const body = encryptPushPayload(sub, JSON.stringify(payloadObj));
+      const u = new URL(sub.endpoint);
+      const lib = u.protocol === 'http:' ? require('node:http') : require('node:https');
+      const req = lib.request(u, {
+        method: 'POST', timeout: 10000,
+        headers: {
+          'Authorization': `vapid t=${jwt}, k=${publicKey}`,
+          'TTL': '86400', 'Urgency': 'high',
+          'Content-Encoding': 'aes128gcm',
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': body.length,
+        },
+      }, (resp) => {
+        resp.resume();
+        if (resp.statusCode === 404 || resp.statusCode === 410)
+          db.prepare('DELETE FROM push_subscriptions WHERE id=?').run(sub.id);
+      });
+      req.on('error', () => {});
+      req.on('timeout', () => req.destroy());
+      req.end(body);
+    } catch { /* push gagal tidak boleh mengganggu aplikasi */ }
+  }
+}
+// Buat notifikasi untuk daftar user (unik, hanya yang aktif di toko itu)
+// lalu kirim Web Push ke HP mereka yang sudah mengizinkan.
+function notifyUsers(storeId, userIds, kind, title, body, tab, dedupeKey) {
+  const ids = [...new Set((userIds || []).map(Number).filter(Boolean))];
+  for (const uid of ids) {
+    const u = db.prepare("SELECT id FROM users WHERE id=? AND store_id=? AND status='active'").get(uid, storeId);
+    if (!u) continue;
+    try {
+      db.prepare(`INSERT INTO notifications (store_id,user_id,kind,title,body,tab,dedupe_key,created_at)
+                  VALUES (?,?,?,?,?,?,?,?)`)
+        .run(storeId, uid, kind, title, body || '', tab || 'jadwal', dedupeKey || null, now());
+    } catch (e) {
+      if (dedupeKey && /UNIQUE/i.test(e.message)) continue; // pengingat sama hari ini sudah dibuat
+      throw e;
+    }
+    sendPushToUser(uid, { title, body: body || '', tab: tab || 'jadwal', kind });
+  }
+}
+const leaderIds = (storeId, exceptId) => db.prepare(
+  "SELECT id FROM users WHERE store_id=? AND role='leader' AND status='active'").all(storeId)
+  .map(r => r.id).filter(id => id !== exceptId);
+function userDisplayById(id, viewer) {
+  const u = db.prepare('SELECT id,name,display_name,leader_alias FROM users WHERE id=?').get(id);
+  return u ? effectiveName(u, viewer) : 'Seseorang';
+}
+// Pengingat leader: jadwal minggu depan (Senin-Minggu) masih kosong/belum lengkap.
+function nextWeekRange() {
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  const dow = (d.getDay() + 6) % 7; // Senin=0
+  const mon = new Date(d.getTime() - dow * 86400000 + 7 * 86400000);
+  const sun = new Date(mon.getTime() + 6 * 86400000);
+  const f = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
+  return { from: f(mon), to: f(sun) };
+}
+function scheduleReminderInfo(u) {
+  if (!u || u.role !== 'leader') return null;
+  const { from, to } = nextWeekRange();
+  const active = db.prepare("SELECT COUNT(*) AS n FROM users WHERE store_id=? AND status='active'").get(u.store_id).n;
+  const filled = db.prepare(
+    'SELECT COUNT(*) AS n FROM assignments WHERE store_id=? AND date>=? AND date<=?')
+    .get(u.store_id, from, to).n;
+  const total = active * 7;
+  if (!active || filled >= total) return null;
+  return { from, to, filled, total,
+    message: filled === 0
+      ? 'Jadwal minggu depan masih kosong. Yuk atur jadwal karyawanmu.'
+      : `Jadwal minggu depan baru terisi ${filled} dari ${total} sel. Yuk lengkapi.` };
+}
+// Buat notif pengingat untuk leader ini, maksimal sekali sehari per minggu tujuan.
+function maybeRemindLeader(u) {
+  const info = scheduleReminderInfo(u);
+  if (!info) return null;
+  const today = new Date();
+  const dayKey = `${today.getFullYear()}-${today.getMonth() + 1}-${today.getDate()}`;
+  notifyUsers(u.store_id, [u.id], 'reminder', 'Pengingat bikin jadwal', info.message, 'jadwal',
+    `reminder:${info.from}:${dayKey}`);
+  return info;
+}
+
+// ---------- request jadwal ----------
+const REQ_KINDS = ['libur', 'shift', 'catatan'];
+function scheduleRequestRows(storeId, viewer) {
+  return db.prepare(
+    `SELECT r.*, u.name AS u_name, u.display_name AS u_display, u.leader_alias AS u_alias, u.role AS u_role,
+            s.name AS shift_name, s.start_time AS shift_start, s.color AS shift_color
+     FROM schedule_requests r JOIN users u ON u.id=r.user_id
+     LEFT JOIN shift_types s ON s.id=r.shift_id
+     WHERE r.store_id=? ORDER BY (r.status='pending') DESC, r.date, r.id DESC LIMIT 100`).all(storeId)
+    .map(r => ({
+      id: r.id, date: r.date, kind: r.kind, note: r.note, status: r.status,
+      user: { id: r.user_id, role: r.u_role,
+        displayName: effectiveName({ id: r.user_id, name: r.u_name, display_name: r.u_display, leader_alias: r.u_alias }, viewer) },
+      shift: r.shift_id ? { id: r.shift_id, name: r.shift_name || '(shift dihapus)',
+        startTime: r.shift_start || '', color: r.shift_color || '#6b7280' } : null,
+      isMine: r.user_id === viewer.id,
+      canDecide: viewer.role === 'leader' && r.status === 'pending',
+      canDelete: r.user_id === viewer.id && r.status === 'pending',
+      createdAt: r.created_at,
+    }));
+}
+
+// ---------- pemulihan sandi leader lewat co-leader ----------
+// Kode sekali pakai: verifikasi memakai hash; salinan untuk ditampilkan ke
+// co-leader disimpan terenkripsi AES-256-GCM dengan kunci server di database.
+const RECOVERY_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function recoveryKey() {
+  let k = appSetting('recovery_key');
+  if (!k) { k = crypto.randomBytes(32).toString('hex'); setAppSetting('recovery_key', k); }
+  return Buffer.from(k, 'hex');
+}
+function encryptRecoveryCode(code) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', recoveryKey(), iv);
+  const enc = Buffer.concat([cipher.update(code, 'utf8'), cipher.final()]);
+  return [b64url(iv), b64url(cipher.getAuthTag()), b64url(enc)].join('.');
+}
+function decryptRecoveryCode(stored) {
+  try {
+    const [iv, tag, enc] = String(stored).split('.').map(fromB64url);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', recoveryKey(), iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+  } catch { return null; }
+}
+const recoveryCodeHash = (salt, code) => sha256(`${salt}:${String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '')}`);
 
 // ---------- tukar shift ----------
 const validRealDate = (d) => {
@@ -400,6 +658,7 @@ async function api(req, res, url) {
 
   // status awal: siapa yang sedang masuk (dan tokonya)
   if (p === '/api/state' && method === 'GET') {
+    if (me && me.role === 'leader') maybeRemindLeader(me);
     return send(res, 200, { ok: true, me: me ? publicMe(me) : null });
   }
 
@@ -498,7 +757,9 @@ async function api(req, res, url) {
       .all(me.store_id, from, to);
     const holidays = db.prepare('SELECT date FROM holidays WHERE store_id=? AND date>=? AND date<=?')
       .all(me.store_id, from, to).map(r => r.date);
-    return send(res, 200, { ok: true, me: publicMe(me), users: users.map(u => publicUser(u, me)), shifts, assignments, holidays });
+    const reminder = me.role === 'leader' ? maybeRemindLeader(me) : null;
+    return send(res, 200, { ok: true, me: publicMe(me), users: users.map(u => publicUser(u, me)), shifts, assignments, holidays,
+      reminder, scheduleRequests: scheduleRequestRows(me.store_id, me) });
   }
 
   // atur jadwal satu sel (leader saja, karyawan & shift harus toko sendiri)
@@ -785,6 +1046,8 @@ async function api(req, res, url) {
        VALUES (?,?,?,?,?,?,?,'waiting_target',?,?)`)
       .run(me.store_id, me.id, target.id, body.myDate, body.targetDate,
            mine.shift_id, theirs.shift_id, now(), now());
+    notifyUsers(me.store_id, [target.id], 'swap_request', 'Ada permintaan tukar shift',
+      `${userDisplayById(me.id, null)} mengajakmu tukar shift. Buka menu Tukar untuk menjawab.`, 'tukar');
     return send(res, 200, { ok: true, swap: publicSwap(swapRow(Number(info.lastInsertRowid), me.store_id), me) });
   }
 
@@ -799,6 +1062,14 @@ async function api(req, res, url) {
       return err(res, 409, 'Permintaan ini sudah tidak menunggu jawabanmu.');
     const next = body.decision === 'approve' ? 'waiting_leader' : 'rejected_target';
     db.prepare('UPDATE swap_requests SET status=?, updated_at=? WHERE id=?').run(next, now(), sw.id);
+    if (next === 'waiting_leader')
+      notifyUsers(me.store_id, leaderIds(me.store_id, me.id), 'swap_leader',
+        'Tukar shift menunggu persetujuanmu',
+        `${sw.r_name} dan ${sw.t_name} sudah sepakat tukar shift. Buka menu Tukar untuk memutuskan.`, 'tukar');
+    else
+      notifyUsers(me.store_id, [sw.requester_id, sw.target_id], 'swap_result',
+        'Tukar shift ditolak teman',
+        `${sw.t_name} menolak permintaan tukar shift. Jadwal tidak berubah.`, 'tukar');
     return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
   }
 
@@ -813,6 +1084,9 @@ async function api(req, res, url) {
       return err(res, 409, 'Permintaan ini belum/tidak lagi menunggu persetujuan leader.');
     if (body.decision !== 'approve') {
       db.prepare("UPDATE swap_requests SET status='rejected_leader', updated_at=? WHERE id=?").run(now(), sw.id);
+      notifyUsers(me.store_id, [sw.requester_id, sw.target_id], 'swap_result',
+        'Tukar shift ditolak leader',
+        'Leader menolak tukar shift kalian. Jadwal tidak berubah.', 'tukar');
       return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
     }
     if (sw.r_status !== 'active' || sw.t_status !== 'active')
@@ -830,6 +1104,9 @@ async function api(req, res, url) {
         .run(sw.requester_shift_id, me.store_id, sw.target_id, sw.target_date);
       db.prepare("UPDATE swap_requests SET status='approved', updated_at=? WHERE id=?").run(now(), sw.id);
       db.exec('COMMIT');
+      notifyUsers(me.store_id, [sw.requester_id, sw.target_id], 'swap_result',
+        'Tukar shift disetujui',
+        'Leader menyetujui tukar shift kalian. Jadwal sudah tertukar.', 'tukar');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
   }
@@ -844,7 +1121,190 @@ async function api(req, res, url) {
     if (!SWAP_PENDING.includes(sw.status))
       return err(res, 409, 'Permintaan ini sudah selesai, tidak bisa dibatalkan.');
     db.prepare("UPDATE swap_requests SET status='cancelled', updated_at=? WHERE id=?").run(now(), sw.id);
+    notifyUsers(me.store_id, [sw.target_id], 'swap_result', 'Tukar shift dibatalkan',
+      `${sw.r_name} membatalkan permintaan tukar shift.`, 'tukar');
     return send(res, 200, { ok: true, swap: publicSwap(swapRow(sw.id, me.store_id), me) });
+  }
+
+
+  // ---------- notifikasi ----------
+  if (p === '/api/notifications' && method === 'GET') {
+    if (needLogin()) return;
+    if (me.role === 'leader') maybeRemindLeader(me);
+    const rows = db.prepare(
+      'SELECT id,kind,title,body,tab,is_read,created_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50')
+      .all(me.id);
+    return send(res, 200, { ok: true, unread: unreadNotifCount(me),
+      notifications: rows.map(r => ({ id: r.id, kind: r.kind, title: r.title, body: r.body,
+        tab: r.tab, read: !!r.is_read, createdAt: r.created_at })) });
+  }
+  if (p === '/api/notifications/read' && method === 'POST') {
+    if (needLogin()) return;
+    if (body.id) db.prepare('UPDATE notifications SET is_read=1 WHERE id=? AND user_id=?').run(body.id, me.id);
+    else db.prepare('UPDATE notifications SET is_read=1 WHERE user_id=?').run(me.id);
+    return send(res, 200, { ok: true, unread: unreadNotifCount(me) });
+  }
+  // suara notifikasi nyala/mati, tersimpan per akun
+  if (p === '/api/me/notif-sound' && method === 'POST') {
+    if (needLogin()) return;
+    if (typeof body.enabled !== 'boolean') return err(res, 400, 'Pilihan suara tidak valid.');
+    db.prepare('UPDATE users SET notif_sound=? WHERE id=?').run(body.enabled ? 1 : 0, me.id);
+    return send(res, 200, { ok: true, notifSound: body.enabled });
+  }
+  // Web Push: kunci publik VAPID + simpan subscription HP user ini
+  if (p === '/api/push/public-key' && method === 'GET') {
+    if (needLogin()) return;
+    return send(res, 200, { ok: true, publicKey: vapidKeys().publicKey });
+  }
+  if (p === '/api/push/subscribe' && method === 'POST') {
+    if (needLogin()) return;
+    const sub = body.subscription || {};
+    const keys = sub.keys || {};
+    let endpointOk = false;
+    try { const u = new URL(sub.endpoint); endpointOk = u.protocol === 'https:' && sub.endpoint.length <= 1000; } catch {}
+    if (!endpointOk || fromB64url(keys.p256dh).length !== 65 || fromB64url(keys.auth).length < 16)
+      return err(res, 400, 'Data notifikasi HP tidak valid.');
+    db.prepare(`INSERT INTO push_subscriptions (user_id,endpoint,p256dh,auth,created_at) VALUES (?,?,?,?,?)
+                ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id,
+                  p256dh=excluded.p256dh, auth=excluded.auth`)
+      .run(me.id, sub.endpoint, keys.p256dh, keys.auth, now());
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/push/unsubscribe' && method === 'POST') {
+    if (needLogin()) return;
+    db.prepare('DELETE FROM push_subscriptions WHERE user_id=? AND endpoint=?').run(me.id, String(body.endpoint || ''));
+    return send(res, 200, { ok: true });
+  }
+
+  // ---------- request jadwal (terbaca semua orang di toko) ----------
+  if (p === '/api/schedule-requests' && method === 'GET') {
+    if (needLogin()) return;
+    return send(res, 200, { ok: true, requests: scheduleRequestRows(me.store_id, me) });
+  }
+  if (p === '/api/schedule-requests/create' && method === 'POST') {
+    if (needLogin()) return;
+    if (!validRealDate(body.date)) return err(res, 400, 'Tanggal tidak valid.');
+    if (!REQ_KINDS.includes(body.kind))
+      return err(res, 400, 'Jenis request tidak dikenal. Pilih Minta libur, Minta shift tertentu, atau Catatan.');
+    const note = typeof body.note === 'string' ? body.note.trim().replace(/\s+/g, ' ') : '';
+    if (note.length > 200) return err(res, 400, 'Keterangan maksimal 200 karakter.');
+    let shiftId = null;
+    if (body.kind === 'shift') {
+      const sh = db.prepare('SELECT id,name FROM shift_types WHERE id=? AND store_id=?').get(body.shiftId, me.store_id);
+      if (!sh) return err(res, 404, 'Shift tidak ditemukan di toko ini.');
+      shiftId = sh.id;
+    }
+    if (body.kind === 'catatan' && !note) return err(res, 400, 'Isi keterangan request-nya dulu ya.');
+    const info = db.prepare(
+      `INSERT INTO schedule_requests (store_id,user_id,date,kind,shift_id,note,status,created_at,updated_at)
+       VALUES (?,?,?,?,?,?,'pending',?,?)`)
+      .run(me.store_id, me.id, body.date, body.kind, shiftId, note, now(), now());
+    const kindLabel = body.kind === 'libur' ? 'minta libur' : body.kind === 'shift' ? 'minta shift tertentu' : 'menulis catatan jadwal';
+    // Notif hanya untuk leader lain agar tidak berisik untuk semua crew.
+    notifyUsers(me.store_id, leaderIds(me.store_id, me.id), 'schedule_request',
+      'Ada request jadwal baru',
+      `${userDisplayById(me.id, null)} ${kindLabel} tanggal ${body.date}. Buka menu Jadwal untuk melihat.`, 'jadwal');
+    return send(res, 200, { ok: true, id: Number(info.lastInsertRowid),
+      requests: scheduleRequestRows(me.store_id, me) });
+  }
+  if (p === '/api/schedule-requests/decide' && method === 'POST') {
+    if (needLeader()) return;
+    if (!['done', 'rejected'].includes(body.decision)) return err(res, 400, 'Keputusan tidak valid.');
+    const r = db.prepare('SELECT * FROM schedule_requests WHERE id=? AND store_id=?').get(body.id, me.store_id);
+    if (!r) return err(res, 404, 'Request tidak ditemukan di toko ini.');
+    if (r.status !== 'pending') return err(res, 409, 'Request ini sudah diputuskan.');
+    db.prepare('UPDATE schedule_requests SET status=?, decided_by=?, updated_at=? WHERE id=?')
+      .run(body.decision, me.id, now(), r.id);
+    notifyUsers(me.store_id, [r.user_id], 'schedule_request',
+      body.decision === 'done' ? 'Request jadwalmu sudah diatur' : 'Request jadwalmu ditolak',
+      `Request tanggal ${r.date} ${body.decision === 'done' ? 'sudah diatur leader' : 'ditolak leader'}.`, 'jadwal');
+    return send(res, 200, { ok: true, requests: scheduleRequestRows(me.store_id, me) });
+  }
+  if (p === '/api/schedule-requests/delete' && method === 'POST') {
+    if (needLogin()) return;
+    const r = db.prepare('SELECT * FROM schedule_requests WHERE id=? AND store_id=?').get(body.id, me.store_id);
+    if (!r) return err(res, 404, 'Request tidak ditemukan di toko ini.');
+    if (r.user_id !== me.id) return err(res, 403, 'Hanya pembuat request yang bisa menghapusnya.');
+    if (r.status !== 'pending') return err(res, 409, 'Request yang sudah diputuskan tidak bisa dihapus.');
+    db.prepare('DELETE FROM schedule_requests WHERE id=?').run(r.id);
+    return send(res, 200, { ok: true, requests: scheduleRequestRows(me.store_id, me) });
+  }
+
+  // ---------- pemulihan sandi leader lewat co-leader ----------
+  // Jawaban layar selalu sama, tidak membocorkan akun ada/tidak atau
+  // toko punya co-leader/tidak. Kode hanya muncul di akun leader lain
+  // toko yang sama; tanpa email/WA.
+  if (p === '/api/recovery/request' && method === 'POST') {
+    const generic = { ok: true,
+      message: 'Kalau akun leader itu ada dan tokonya punya co-leader, kode pemulihan akan muncul di akun co-leader. Minta kodenya langsung ke co-leader-mu ya.' };
+    const store = storeByCode(body.storeCode);
+    const u = store
+      ? db.prepare("SELECT * FROM users WHERE store_id=? AND name_key=? AND role='leader' AND status='active'")
+          .get(store.id, nameKey(body.name))
+      : null;
+    if (!u) return send(res, 200, generic);
+    const others = leaderIds(store.id, u.id);
+    if (!others.length) return send(res, 200, generic); // cuma satu leader: tidak ada yang bisa memberi kode
+    // Permintaan baru membatalkan kode lama yang belum dipakai untuk akun ini.
+    db.prepare('UPDATE password_recovery SET used_at=? WHERE user_id=? AND used_at IS NULL').run(now(), u.id);
+    let code = '';
+    for (let i = 0; i < 6; i++) code += RECOVERY_ALPHABET[crypto.randomInt(RECOVERY_ALPHABET.length)];
+    const salt = crypto.randomBytes(8).toString('hex');
+    db.prepare(`INSERT INTO password_recovery
+        (store_id,user_id,code_hash,code_enc,attempts,expires_at,created_at)
+       VALUES (?,?,?,?,0,?,?)`)
+      .run(store.id, u.id, `${salt}$${recoveryCodeHash(salt, code)}`,
+           encryptRecoveryCode(code), now() + 30 * 60 * 1000, now());
+    notifyUsers(store.id, others, 'recovery', 'Ada permintaan pemulihan sandi',
+      `${userDisplayById(u.id, null)} lupa sandi leader. Kode pemulihannya ada di menu Karyawan/Profil kamu. Berikan langsung ke dia ya.`,
+      'karyawan');
+    return send(res, 200, generic);
+  }
+  // Kode pemulihan yang menunggu, hanya untuk leader lain toko yang sama.
+  if (p === '/api/recovery/pending' && method === 'GET') {
+    if (needLeader()) return;
+    const rows = db.prepare(
+      `SELECT pr.id, pr.user_id, pr.code_enc, pr.expires_at, u.name, u.display_name, u.leader_alias
+       FROM password_recovery pr JOIN users u ON u.id=pr.user_id
+       WHERE pr.store_id=? AND pr.user_id<>? AND pr.used_at IS NULL AND pr.expires_at>?
+       ORDER BY pr.id DESC`).all(me.store_id, me.id, now());
+    return send(res, 200, { ok: true, pending: rows.map(r => ({
+      id: r.id, userId: r.user_id,
+      displayName: effectiveName({ id: r.user_id, name: r.name, display_name: r.display_name, leader_alias: r.leader_alias }, me),
+      code: decryptRecoveryCode(r.code_enc), expiresAt: r.expires_at })) });
+  }
+  if (p === '/api/recovery/reset' && method === 'POST') {
+    const failMsg = 'Kode pemulihan salah, sudah kedaluwarsa, atau sudah dipakai. Minta kode baru ke co-leader-mu.';
+    if (!validPass(body.newPassword)) return err(res, 400, 'Sandi baru minimal 4 karakter, boleh sepanjang apa pun.');
+    const store = storeByCode(body.storeCode);
+    const u = store
+      ? db.prepare("SELECT * FROM users WHERE store_id=? AND name_key=? AND role='leader' AND status='active'")
+          .get(store.id, nameKey(body.name))
+      : null;
+    if (!u) return err(res, 400, failMsg);
+    const rec = db.prepare(
+      'SELECT * FROM password_recovery WHERE user_id=? AND used_at IS NULL ORDER BY id DESC LIMIT 1').get(u.id);
+    if (!rec || rec.expires_at <= now()) {
+      if (rec) db.prepare('UPDATE password_recovery SET used_at=? WHERE id=?').run(now(), rec.id);
+      return err(res, 400, failMsg);
+    }
+    const [salt, hash] = String(rec.code_hash).split('$');
+    const given = recoveryCodeHash(salt, body.code);
+    const okCode = hash && given.length === hash.length &&
+      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(hash));
+    if (!okCode) {
+      const attempts = rec.attempts + 1;
+      db.prepare('UPDATE password_recovery SET attempts=?, used_at=? WHERE id=?')
+        .run(attempts, attempts >= 5 ? now() : null, rec.id);
+      return err(res, 400, attempts >= 5
+        ? 'Kode salah 5 kali, kode ini hangus. Minta kode baru ke co-leader-mu.' : failMsg);
+    }
+    db.prepare('UPDATE users SET pass_hash=? WHERE id=?').run(hashPassword(body.newPassword), u.id);
+    db.prepare('UPDATE password_recovery SET used_at=? WHERE id=?').run(now(), rec.id);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id); // sesi lama dimatikan
+    notifyUsers(store.id, leaderIds(store.id, u.id), 'recovery', 'Sandi leader sudah diganti',
+      `${userDisplayById(u.id, null)} sudah mengganti sandinya lewat kode pemulihan.`, 'karyawan');
+    return send(res, 200, { ok: true, message: 'Sandi berhasil diganti. Silakan masuk pakai sandi baru.' });
   }
 
   return err(res, 404, 'Tidak ditemukan.');
@@ -1682,7 +2142,7 @@ const manifestJson = JSON.stringify({
 // /api/* TIDAK PERNAH di-cache (selalu jaringan), navigasi network-first
 // tanpa menyimpan halaman, hanya ikon+manifest yang di-cache.
 const serviceWorkerJs = [
-  "const CACHE = 'jadwal-shift-ikon-v2';",
+  "const CACHE = 'jadwal-shift-ikon-v3';",
   "const STATIC = ['/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];",
   "self.addEventListener('install', (e) => {",
   "  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(STATIC)).then(() => self.skipWaiting()));",
@@ -1697,6 +2157,21 @@ const serviceWorkerJs = [
   "  if (STATIC.includes(url.pathname)) {",
   "    e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request)));",
   "  }",
+  "});",
+  "self.addEventListener('push', (e) => {",
+  "  let data = {};",
+  "  try { data = e.data ? e.data.json() : {}; } catch { data = { title: 'Jadwal Shift', body: e.data ? e.data.text() : '' }; }",
+  "  e.waitUntil(self.registration.showNotification(data.title || 'Jadwal Shift', {",
+  "    body: data.body || '', icon: '/icon-192.png', badge: '/icon-192.png',",
+  "    vibrate: [200, 100, 200], data: { tab: data.tab || 'jadwal' },",
+  "  }));",
+  "});",
+  "self.addEventListener('notificationclick', (e) => {",
+  "  e.notification.close();",
+  "  e.waitUntil(clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {",
+  "    for (const c of list) { if ('focus' in c) return c.focus(); }",
+  "    return clients.openWindow('/');",
+  "  }));",
   "});",
   "",
 ].join('\n');
@@ -1874,10 +2349,28 @@ const indexHtml = [
   "  .themeopt{border:2px solid var(--border2);border-radius:14px;background:var(--input);color:var(--text);padding:10px 6px;cursor:pointer;font-size:14px;font-weight:700}",
   "  .themeopt .swatch{display:block;height:34px;border-radius:9px;margin-bottom:7px;border:1px solid rgba(0,0,0,.18)}",
   "  .themeopt.selected{border-color:var(--accent);outline:2px solid var(--accent);outline-offset:1px}",
+  "  .bellwrap{position:relative;float:right}",
+  "  .bell{background:rgba(255,255,255,.16);color:#fff;border:none;width:44px;height:44px;border-radius:50%;font-size:21px;cursor:pointer}",
+  "  .bell .navbadge{top:-4px;left:auto;right:-4px}",
+  "  #toasts{position:fixed;left:10px;right:10px;top:10px;z-index:40;display:flex;flex-direction:column;gap:8px;pointer-events:none}",
+  "  .toast{background:var(--sheet);color:var(--text);border:1.5px solid var(--accent);border-radius:14px;padding:12px 14px;box-shadow:var(--shadow);pointer-events:auto;cursor:pointer;animation:toastin .25s ease-out}",
+  "  .toast b{display:block;font-size:15px}",
+  "  .toast span{font-size:13.5px;color:var(--muted)}",
+  "  @keyframes toastin{from{transform:translateY(-14px);opacity:0}to{transform:none;opacity:1}}",
+  "  .reminder{background:linear-gradient(135deg,#92400e,#b45309);color:#fff7ed;border:none}",
+  "  .reminder h2{color:#fff}",
+  "  .notifitem{padding:11px 0;border-bottom:1px solid var(--row)}",
+  "  .notifitem:last-child{border-bottom:none}",
+  "  .notifitem.unread b::after{content:\" • baru\";color:var(--accent);font-size:12px}",
+  "  textarea{width:100%;padding:13px;border-radius:12px;border:1px solid var(--border2);background:var(--input);color:var(--text);font-size:16px;font-family:inherit}",
+  "  .switchrow{display:flex;align-items:center;gap:10px;margin-top:14px}",
+  "  .switchrow input{width:auto;transform:scale(1.5)}",
   "</style>",
   "</head>",
   "<body>",
+  "<div id=\"toasts\"></div>",
   "<header>",
+  "  <span class=\"bellwrap hidden\" id=\"bellWrap\"><button class=\"bell\" id=\"bellBtn\" aria-label=\"Notifikasi\">🔔<span class=\"navbadge hidden\" id=\"notifBadge\"></span></button></span>",
   "  <h1>Jadwal Shift</h1>",
   "  <div class=\"sub\" id=\"headerSub\">Shift Karyawan Toko</div>",
   "  <div id=\"weekNav\" class=\"weeknav hidden\" style=\"margin-top:14px\">",
@@ -1926,8 +2419,104 @@ const indexHtml = [
   "  el.classList.toggle('hidden', n <= 0);",
   "}",
   "async function refreshBadge(){",
-  "  try { const s = await api('/api/state'); if (s.me) { setSwapBadge(s.me.swapBadge); applyTheme(s.me.theme, s.me); } }",
+  "  try { const s = await api('/api/state'); if (s.me) { setSwapBadge(s.me.swapBadge); setNotifBadge(s.me.notifBadge); applyTheme(s.me.theme, s.me); } }",
   "  catch {}",
+  "}",
+  "",
+  "// ---------- notifikasi berbunyi ----------",
+  "let notifTimer = null, lastNotifId = 0, audioCtx = null;",
+  "function setNotifBadge(n){",
+  "  const el = $('#notifBadge'); if (!el) return;",
+  "  n = Number(n) || 0;",
+  "  el.textContent = n > 99 ? '99+' : String(n);",
+  "  el.classList.toggle('hidden', n <= 0);",
+  "}",
+  "document.addEventListener('click', ()=>{",
+  "  try {",
+  "    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();",
+  "    if (audioCtx.state === 'suspended') audioCtx.resume();",
+  "  } catch {}",
+  "}, { passive:true });",
+  "// Bunyi beda per jenis, dibuat programatis (tanpa file suara).",
+  "function playNotifSound(kind){",
+  "  if (!me || me.notifSound === false) return;",
+  "  const patterns = {",
+  "    swap_request:[880,1174], swap_leader:[784,988,1174],",
+  "    swap_result:[659,880,1046], reminder:[523,523,659],",
+  "    schedule_request:[740,988], recovery:[988,988,1318],",
+  "  };",
+  "  const notes = patterns[kind] || [880,1174];",
+  "  try {",
+  "    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();",
+  "    if (audioCtx.state === 'suspended') audioCtx.resume();",
+  "    notes.forEach((freq,i)=>{",
+  "      const o = audioCtx.createOscillator(), g = audioCtx.createGain();",
+  "      o.type = 'sine'; o.frequency.value = freq;",
+  "      const t = audioCtx.currentTime + i*0.16;",
+  "      g.gain.setValueAtTime(0.0001, t);",
+  "      g.gain.exponentialRampToValueAtTime(0.22, t+0.02);",
+  "      g.gain.exponentialRampToValueAtTime(0.0001, t+0.28);",
+  "      o.connect(g).connect(audioCtx.destination);",
+  "      o.start(t); o.stop(t+0.3);",
+  "    });",
+  "  } catch {}",
+  "  try { if (navigator.vibrate) navigator.vibrate(kind==='reminder' ? [120,80,120] : [200,100,200]); } catch {}",
+  "}",
+  "function showToast(n){",
+  "  const box = $('#toasts'); if (!box) return;",
+  "  const el = document.createElement('div');",
+  "  el.className = 'toast';",
+  "  el.innerHTML = `<b>${esc(n.title)}</b><span>${esc(n.body||'')}</span>`;",
+  "  el.onclick = ()=>{ el.remove(); if (n.tab) { tab = n.tab; enterApp(); } };",
+  "  box.appendChild(el);",
+  "  setTimeout(()=>el.remove(), 8000);",
+  "}",
+  "async function pollNotifications(first){",
+  "  if (!me) return;",
+  "  try {",
+  "    const data = await api('/api/notifications');",
+  "    setNotifBadge(data.unread);",
+  "    const fresh = data.notifications.filter(n=>n.id > lastNotifId && !n.read);",
+  "    if (data.notifications.length)",
+  "      lastNotifId = Math.max(lastNotifId, ...data.notifications.map(n=>n.id));",
+  "    if (!first) fresh.reverse().forEach(n=>{ showToast(n); playNotifSound(n.kind); });",
+  "    if (fresh.length && !first) refreshBadge();",
+  "  } catch {}",
+  "}",
+  "function startNotifPolling(){",
+  "  stopNotifPolling();",
+  "  pollNotifications(true);",
+  "  notifTimer = setInterval(()=>pollNotifications(false), 15000);",
+  "}",
+  "function stopNotifPolling(){ if (notifTimer) { clearInterval(notifTimer); notifTimer = null; } }",
+  "async function openNotifications(){",
+  "  openSheet('<h3>Notifikasi</h3><p class=\"muted\">Memuat…</p>');",
+  "  try {",
+  "    const data = await api('/api/notifications');",
+  "    const html = data.notifications.length",
+  "      ? data.notifications.map(n=>`<div class=\"notifitem ${n.read?'':'unread'}\"><b>${esc(n.title)}</b><br><span class=\"muted\">${esc(n.body||'')}</span></div>`).join('')",
+  "      : '<p class=\"muted\">Belum ada notifikasi.</p>';",
+  "    openSheet(`<h3>Notifikasi</h3>${html}",
+  "      <button class=\"btn secondary\" id=\"notifReadAll\">Tandai semua dibaca</button>",
+  "      <button class=\"btn secondary\" onclick=\"closeSheet()\">Tutup</button>`);",
+  "    $('#notifReadAll').onclick = async ()=>{",
+  "      await api('/api/notifications/read', {}); setNotifBadge(0); closeSheet();",
+  "    };",
+  "  } catch(e){ openSheet(`<h3>Notifikasi</h3><p class=\"muted\">${esc(e.message)}</p>`); }",
+  "}",
+  "async function enablePushNotifications(){",
+  "  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window))",
+  "    throw new Error('HP/browser ini belum mendukung notifikasi push. Notifikasi di dalam aplikasi tetap jalan.');",
+  "  const perm = await Notification.requestPermission();",
+  "  if (perm !== 'granted') throw new Error('Izin notifikasi belum diberikan. Cek pengaturan notifikasi HP untuk aplikasi ini ya.');",
+  "  const reg = await navigator.serviceWorker.ready;",
+  "  const { publicKey } = await api('/api/push/public-key');",
+  "  const raw = atob(publicKey.replace(/-/g,'+').replace(/_/g,'/'));",
+  "  const key = Uint8Array.from(raw, c=>c.charCodeAt(0));",
+  "  let sub = await reg.pushManager.getSubscription();",
+  "  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly:true, applicationServerKey:key });",
+  "  await api('/api/push/subscribe', { subscription: sub.toJSON() });",
+  "  return true;",
   "}",
   "",
   "async function api(path, body) {",
@@ -1973,6 +2562,7 @@ const indexHtml = [
   "  me = s.me;",
   "  applyTheme(me ? me.theme : 'gelap');",
   "  setSwapBadge(me ? me.swapBadge : 0);",
+  "  setNotifBadge(me ? me.notifBadge : 0);",
   "  if (me) return enterApp();",
   "  viewHome();",
   "}",
@@ -1990,7 +2580,9 @@ const indexHtml = [
   "  $('#toRegister').onclick = viewRegister;",
   "}",
   "function shellAuth(html){",
-  "  applyTheme('gelap'); setSwapBadge(0);",
+  "  stopNotifPolling(); lastNotifId = 0;",
+  "  applyTheme('gelap'); setSwapBadge(0); setNotifBadge(0);",
+  "  $('#bellWrap').classList.add('hidden');",
   "  $('#bottomNav').classList.add('hidden');",
   "  $('#weekNav').classList.add('hidden');",
   "  $('#headerSub').textContent = 'Shift karyawan, semua toko bisa pakai';",
@@ -2039,6 +2631,7 @@ const indexHtml = [
   "    ${passField('pass','Sandi')}",
   "    <div class=\"error\" id=\"err\"></div>",
   "    <button class=\"btn\" id=\"go\">Masuk</button>",
+  "    <button class=\"link\" id=\"toRecovery\">Lupa sandi leader?</button><br>",
   "    <button class=\"link\" id=\"toRegister\">Belum punya akun? Daftar jadi crew</button><br>",
   "    <button class=\"link\" id=\"back\">← Kembali</button>",
   "  </div>`);",
@@ -2048,7 +2641,40 @@ const indexHtml = [
   "    catch(e){ showError(e); }",
   "  };",
   "  $('#toRegister').onclick = viewRegister;",
+  "  $('#toRecovery').onclick = viewRecovery;",
   "}",
+  "function viewRecovery(){",
+  "  shellAuth(`<div class=\"card\">",
+  "    <h2>Lupa sandi leader?</h2>",
+  "    <p class=\"muted\">Tanpa email/WA. Minta kode pemulihan di bawah, kodenya muncul di akun <b>co-leader</b> (leader lain) toko yang sama. Minta kode itu langsung ke co-leader-mu, lalu masukkan di sini untuk membuat sandi baru. Kode berlaku 30 menit dan cuma bisa dipakai sekali.</p>",
+  "    <p class=\"muted\">Kalau tokomu baru punya satu leader, tidak ada co-leader yang bisa memberi kode. Tambah co-leader selagi masih bisa masuk ya, biar aman.</p>",
+  "    <label>Kode toko</label><input id=\"recStoreCode\" placeholder=\"Contoh: ABCD-2345\" style=\"text-transform:uppercase\">",
+  "    <label>Nama leader</label><input id=\"recName\" autocomplete=\"username\" placeholder=\"Nama leader yang lupa sandi\">",
+  "    <div class=\"error\" id=\"err\"></div><div class=\"okmsg\" id=\"ok\"></div>",
+  "    <button class=\"btn secondary\" id=\"recRequest\">Minta Kode Pemulihan ke Co-Leader</button>",
+  "    <label>Kode pemulihan dari co-leader</label><input id=\"recCode\" placeholder=\"Contoh: K7M2QX\" style=\"text-transform:uppercase\">",
+  "    ${passField('recNewPass','Sandi baru (minimal 4 karakter, tanpa batas)')}",
+  "    ${passField('recNewPass2','Ulangi sandi baru')}",
+  "    <button class=\"btn\" id=\"recReset\">Ganti Sandi</button>",
+  "    <button class=\"link\" id=\"back\">← Kembali</button>",
+  "  </div>`);",
+  "  $('#back').onclick = viewHome;",
+  "  $('#recRequest').onclick = async ()=>{",
+  "    try {",
+  "      const r = await api('/api/recovery/request', {storeCode:$('#recStoreCode').value, name:$('#recName').value});",
+  "      $('#ok').textContent = r.message; $('#err').textContent='';",
+  "    } catch(e){ showError(e); }",
+  "  };",
+  "  $('#recReset').onclick = async ()=>{",
+  "    try {",
+  "      if ($('#recNewPass').value !== $('#recNewPass2').value) throw new Error('Sandi ulangan tidak sama.');",
+  "      const r = await api('/api/recovery/reset', {storeCode:$('#recStoreCode').value, name:$('#recName').value,",
+  "        code:$('#recCode').value, newPassword:$('#recNewPass').value});",
+  "      $('#ok').textContent = r.message; $('#err').textContent='';",
+  "    } catch(e){ showError(e); }",
+  "  };",
+  "}",
+  "",
   "function viewRegister(){",
   "  shellAuth(`<div class=\"card\">",
   "    <h2>Daftar jadi crew</h2>",
@@ -2082,7 +2708,10 @@ const indexHtml = [
   "    b.onclick=()=>{ tab=b.dataset.tab; enterApp(); };",
   "  });",
   "  $('#weekNav').classList.toggle('hidden', tab!=='jadwal');",
-  "  applyTheme(me.theme); setSwapBadge(me.swapBadge);",
+  "  $('#bellWrap').classList.remove('hidden');",
+  "  $('#bellBtn').onclick = openNotifications;",
+  "  applyTheme(me.theme); setSwapBadge(me.swapBadge); setNotifBadge(me.notifBadge);",
+  "  if (!notifTimer) startNotifPolling();",
   "  refreshBadge();",
   "  if (tab==='jadwal') viewBoard();",
   "  else if (tab==='karyawan') viewUsers();",
@@ -2111,7 +2740,10 @@ const indexHtml = [
   "  const leader = me.role==='leader';",
   "  const nowD = new Date();",
   "",
-  "  let html = `<div class=\"card todaycard\"><div class=\"grow\">",
+  "  let html = '';",
+  "  if (leader && board.reminder) html += `<div class=\"card reminder\"><h2>🔔 Pengingat bikin jadwal</h2>",
+  "    <p style=\"margin:4px 0 0\">${esc(board.reminder.message)}</p></div>`;",
+  "  html += `<div class=\"card todaycard\"><div class=\"grow\">",
   "      <div class=\"muted\">Hari ini, ${DAYS[(nowD.getDay()+6)%7]} ${nowD.getDate()} ${MONTHS[nowD.getMonth()]} ${nowD.getFullYear()}</div>",
   "      <h2 style=\"margin-top:4px\">${myToday ? 'Jadwalmu hari ini' : 'Jadwalmu hari ini belum diatur'}</h2>",
   "    </div>${myToday ? `<span class=\"todaybadge\" style=\"background:${esc(myToday.color)}\">${esc(myToday.name)}${myToday.start_time?' '+myToday.start_time.replace(':','.') : ''}</span>` : ''}</div>`;",
@@ -2155,7 +2787,69 @@ const indexHtml = [
   "  html += leader",
   "    ? `<p class=\"muted hint\">Ketuk sel karyawan untuk mengatur shiftnya, sel <b>+</b> untuk yang belum terjadwal. Ketuk tanggal untuk menandai libur toko.</p>`",
   "    : `<p class=\"muted hint\">Kamu bisa melihat jadwal di sini. Yang mengatur jadwal adalah leader.</p>`;",
+  "  html += scheduleRequestsHtml(board.scheduleRequests || []);",
   "  app.innerHTML = html;",
+  "  initScheduleRequestForm();",
+  "}",
+  "// ---------- request jadwal (terbaca semua orang di toko) ----------",
+  "function reqKindLabel(r){",
+  "  if (r.kind==='libur') return 'Minta libur';",
+  "  if (r.kind==='shift') return 'Minta shift ' + (r.shift ? r.shift.name : '');",
+  "  return 'Catatan';",
+  "}",
+  "function reqStatusPill(status){",
+  "  const map = { pending:['Menunggu leader','wait'], done:['Sudah diatur','ok'], rejected:['Ditolak','no'] };",
+  "  const m = map[status] || [status,''];",
+  "  return `<span class=\"pill ${m[1]}\">${m[0]}</span>`;",
+  "}",
+  "function scheduleRequestsHtml(requests){",
+  "  const tomorrow = dateStr(new Date(Date.now()+DAY));",
+  "  let html = `<div class=\"card\"><h2>Request Jadwal</h2>",
+  "    <p class=\"muted\">Crew, leader, dan co-leader bisa request jadwal untuk dirinya. Semua orang di toko ini bisa membaca request-nya, leader yang menandai sudah diatur/ditolak.</p>",
+  "    <label>Tanggal</label><input type=\"date\" id=\"reqDate\" value=\"${tomorrow}\">",
+  "    <label>Jenis request</label><select id=\"reqKind\">",
+  "      <option value=\"libur\">Minta libur</option>",
+  "      <option value=\"shift\">Minta shift tertentu</option>",
+  "      <option value=\"catatan\">Catatan</option></select>",
+  "    <div id=\"reqShiftWrap\" class=\"hidden\"><label>Shift yang diminta</label><select id=\"reqShift\">",
+  "      ${(board?board.shifts:[]).map(sh=>`<option value=\"${sh.id}\">${esc(sh.name)}${sh.start_time?' '+sh.start_time.replace(':','.') : ''}</option>`).join('')}</select></div>",
+  "    <label>Keterangan (boleh kosong, maks 200 karakter)</label>",
+  "    <textarea id=\"reqNote\" maxlength=\"200\" rows=\"2\" placeholder=\"Contoh: ada acara keluarga / bisa masuk Middle\"></textarea>",
+  "    <div class=\"error\" id=\"reqErr\"></div>",
+  "    <button class=\"btn\" id=\"reqSubmit\">Kirim Request Jadwal</button>`;",
+  "  if (requests.length) html += requests.map(r=>`<div class=\"rowitem\"><div class=\"grow swapline\">",
+  "      <b>${esc(r.user.displayName)}</b> • ${esc(reqKindLabel(r))}<br>",
+  "      ${fmtLongDate(r.date)}${r.note?`<br><span class=\"muted\">“${esc(r.note)}”</span>`:''}<br>",
+  "      ${reqStatusPill(r.status)}</div>",
+  "      ${r.canDecide?`<button class=\"btn small\" onclick=\"decideRequest(${r.id},'done')\">Sudah diatur</button>",
+  "        <button class=\"btn small danger\" onclick=\"decideRequest(${r.id},'rejected')\">Tolak</button>`:''}",
+  "      ${r.canDelete?`<button class=\"btn small secondary\" onclick=\"deleteRequest(${r.id})\">Hapus</button>`:''}",
+  "    </div>`).join('');",
+  "  else html += `<p class=\"muted\" style=\"margin-top:10px\">Belum ada request jadwal.</p>`;",
+  "  html += `</div>`;",
+  "  return html;",
+  "}",
+  "function initScheduleRequestForm(){",
+  "  const kind = $('#reqKind'); if (!kind) return;",
+  "  kind.onchange = ()=>$('#reqShiftWrap').classList.toggle('hidden', kind.value!=='shift');",
+  "  $('#reqSubmit').onclick = async ()=>{",
+  "    try {",
+  "      await api('/api/schedule-requests/create', { date:$('#reqDate').value, kind:kind.value,",
+  "        shiftId: kind.value==='shift' ? Number($('#reqShift').value) : null, note:$('#reqNote').value });",
+  "      alert('Request jadwal terkirim. Leader dapat notifikasinya.');",
+  "      viewBoard();",
+  "    } catch(e){ $('#reqErr').textContent = e.message; }",
+  "  };",
+  "}",
+  "async function decideRequest(id, decision){",
+  "  if (!confirm(decision==='done' ? 'Tandai request ini sudah diatur?' : 'Tolak request ini?')) return;",
+  "  try { await api('/api/schedule-requests/decide', {id, decision}); viewBoard(); }",
+  "  catch(e){ alert(e.message); }",
+  "}",
+  "async function deleteRequest(id){",
+  "  if (!confirm('Hapus request jadwalmu ini?')) return;",
+  "  try { await api('/api/schedule-requests/delete', {id}); viewBoard(); }",
+  "  catch(e){ alert(e.message); }",
   "}",
   "async function toggleHoliday(date, on){",
   "  if (!confirm(on ? 'Hapus tanda libur toko tanggal ini?' : 'Tandai tanggal ini sebagai libur toko?')) return;",
@@ -2281,9 +2975,18 @@ const indexHtml = [
   "  }",
   "  const data = await api('/api/users');",
   "  const users = data.users; userList = users;",
+  "  let recoveryHtml = '';",
+  "  try {",
+  "    const rec = await api('/api/recovery/pending');",
+  "    if (rec.pending.length) recoveryHtml = `<div class=\"card\"><h2>🔑 Kode pemulihan sandi</h2>",
+  "      <p class=\"muted\">Leader berikut lupa sandi. Berikan kodenya langsung ke dia ya, jangan dibagikan ke orang lain. Kode berlaku 30 menit, sekali pakai.</p>`",
+  "      + rec.pending.map(r=>`<div class=\"rowitem\"><div class=\"grow\"><b>${esc(r.displayName)}</b></div>",
+  "          <span class=\"codebox\" style=\"margin:0;padding:8px 14px;font-size:20px\">${esc(r.code||'')}</span></div>`).join('')",
+  "      + `</div>`;",
+  "  } catch {}",
   "  const pending = users.filter(u=>u.status==='pending');",
   "  const active = users.filter(u=>u.status==='active');",
-  "  let html = `<div class=\"card\"><h2>Kode undangan toko</h2>",
+  "  let html = recoveryHtml + `<div class=\"card\"><h2>Kode undangan toko</h2>",
   "    <p class=\"muted\">Kasih kode ini ke crew <b>${esc(data.store.name)}</b> supaya mereka bisa daftar sendiri. Permintaan masuknya muncul di sini untuk kamu setujui.</p>",
   "    <div class=\"codebox\" id=\"inviteCode\">${esc(data.store.inviteCode)}</div>",
   "    <button class=\"btn secondary\" onclick=\"copyText('${esc(data.store.inviteCode)}')\">Salin kode</button>",
@@ -2468,6 +3171,15 @@ const indexHtml = [
   "    ${me.hasPhotoTheme?'<button type=\"button\" class=\"btn secondary\" id=\"deleteThemePhoto\">Hapus Foto Tema</button>':''}",
   "    <p class=\"muted\" style=\"margin-top:8px\">Tema ini hanya untuk akunmu dan tersimpan di akun, jadi ikut saat kamu masuk di HP lain. Teman satu toko tidak ikut berubah. Foto tema diperkecil otomatis di HP sebelum dikirim, dan hanya kamu yang bisa melihatnya.</p>",
   "    <div class=\"error\" id=\"errTheme\"></div><div class=\"okmsg\" id=\"okTheme\"></div>",
+  "    <label>Notifikasi</label>",
+  "    <div class=\"switchrow\"><input type=\"checkbox\" id=\"notifSound\" ${me.notifSound===false?'':'checked'}>",
+  "      <span>Suara notifikasi (tukar shift, request, pengingat)</span></div>",
+  "    <button type=\"button\" class=\"btn secondary\" id=\"enablePush\">Aktifkan Notifikasi di HP Ini</button>",
+  "    <button type=\"button\" class=\"btn secondary\" id=\"testSound\">Coba Bunyi Notifikasi</button>",
+  "    <p class=\"muted\" style=\"margin-top:8px\">Aktifkan notifikasi supaya tetap dapat pemberitahuan walau aplikasi ditutup. HP akan minta izin dulu.</p>",
+  "    <div class=\"error\" id=\"errNotif\"></div><div class=\"okmsg\" id=\"okNotif\"></div>",
+  "    <div id=\"recoveryPending\"></div>",
+  "    ${me.role==='leader' && me.leaderCount < 2 ? `<p class=\"muted\" style=\"margin-top:10px\">⚠️ Tokomu baru punya satu leader. Tambah co-leader di menu Karyawan biar aman: kalau kamu lupa sandi, kode pemulihannya muncul di akun co-leader.</p>` : ''}",
   "    ${me.store && me.store.inviteCode ? `<p class=\"muted\">Kode undangan tokomu:</p><div class=\"codebox\">${esc(me.store.inviteCode)}</div>` : ''}",
   "    ${passField('oldPass','Sandi lama')}",
   "    ${passField('newPass2','Sandi baru (minimal 4 karakter, tanpa batas)')}",
@@ -2534,7 +3246,34 @@ const indexHtml = [
   "      $('#ok').textContent='Sandi berhasil diganti.'; $('#err').textContent='';",
   "    }catch(e){ showError(e); }",
   "  };",
-  "  $('#logout').onclick = async ()=>{ await api('/api/logout', {}); me=null; tab='jadwal'; boot(); };",
+  "  $('#notifSound').onchange = async (ev)=>{",
+  "    try {",
+  "      const r = await api('/api/me/notif-sound', {enabled:ev.target.checked});",
+  "      me.notifSound = r.notifSound;",
+  "      $('#okNotif').textContent = r.notifSound ? 'Suara notifikasi menyala.' : 'Suara notifikasi dimatikan.';",
+  "      $('#errNotif').textContent='';",
+  "    } catch(e){ $('#errNotif').textContent=e.message; }",
+  "  };",
+  "  $('#enablePush').onclick = async ()=>{",
+  "    try {",
+  "      await enablePushNotifications();",
+  "      $('#okNotif').textContent = 'Notifikasi HP aktif. Pemberitahuan tetap masuk walau aplikasi ditutup.';",
+  "      $('#errNotif').textContent='';",
+  "      playNotifSound('swap_request');",
+  "    } catch(e){ $('#errNotif').textContent=e.message; $('#okNotif').textContent=''; }",
+  "  };",
+  "  $('#testSound').onclick = ()=>{ const keep=me.notifSound; me.notifSound=true; playNotifSound('swap_request'); setTimeout(()=>playNotifSound('reminder'),700); me.notifSound=keep; };",
+  "  if (me.role==='leader') (async ()=>{",
+  "    try {",
+  "      const rec = await api('/api/recovery/pending');",
+  "      const box = $('#recoveryPending'); if (!box || !rec.pending.length) return;",
+  "      box.innerHTML = `<label>🔑 Kode pemulihan sandi</label>",
+  "        <p class=\"muted\">Berikan kode ini langsung ke leader yang lupa sandi. Berlaku 30 menit, sekali pakai.</p>`",
+  "        + rec.pending.map(r=>`<div class=\"rowitem\"><div class=\"grow\"><b>${esc(r.displayName)}</b></div>",
+  "            <span class=\"codebox\" style=\"margin:0;padding:8px 14px;font-size:20px\">${esc(r.code||'')}</span></div>`).join('');",
+  "    } catch {}",
+  "  })();",
+  "  $('#logout').onclick = async ()=>{ stopNotifPolling(); await api('/api/logout', {}); me=null; tab='jadwal'; boot(); };",
   "}",
   "",
   "if ('serviceWorker' in navigator) window.addEventListener('load', ()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));",
