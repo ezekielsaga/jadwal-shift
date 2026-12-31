@@ -1,5 +1,5 @@
 // Pengatur Jadwal Shift — versi web mandiri, banyak toko (multi-tenant)
-// Siapa pun bisa membuat toko sendiri; tiap toko punya leader, crew,
+// Siapa pun bisa membuat toko sendiri; tiap toko punya pemilik toko/leader, crew,
 // shift, dan jadwal sendiri-sendiri, tidak campur dengan toko lain.
 // Crew bergabung memakai kode undangan toko dari leadernya.
 // Node.js tanpa framework, database SQLite bawaan Node (node:sqlite).
@@ -49,7 +49,7 @@ function createSchema() {
     name TEXT NOT NULL,
     name_key TEXT NOT NULL,
     pass_hash TEXT NOT NULL,
-    role TEXT NOT NULL DEFAULT 'crew',          -- leader | crew
+    role TEXT NOT NULL DEFAULT 'crew',          -- owner | leader | crew
     status TEXT NOT NULL DEFAULT 'pending',     -- pending | active | rejected | kicked
     display_name TEXT,                          -- nama tampilan pilihan user sendiri
     leader_alias TEXT,                          -- nama panggilan khusus di mata leader toko
@@ -153,6 +153,14 @@ function createSchema() {
     expires_at INTEGER NOT NULL,
     used_at INTEGER,
     created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS app_suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    body TEXT NOT NULL,
+    sender_role TEXT NOT NULL,       -- owner | leader | crew (tanpa nama orang/toko)
+    status TEXT NOT NULL DEFAULT 'pending', -- pending | done | rejected
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER
   );
   CREATE TABLE IF NOT EXISTS login_attempts (
     key TEXT PRIMARY KEY,
@@ -295,6 +303,18 @@ function newInviteCode() {
 }
 const storeByCode = (code) =>
   db.prepare('SELECT * FROM stores WHERE invite_code=?').get(normalizeCode(code)) || null;
+// Peran di dalam satu toko: Pemilik Toko (owner) di atas Leader, lalu Crew.
+// Pemilik dan leader sama-sama pengelola toko; pembuat aplikasi tidak
+// memantau toko orang (desentralisasi), hanya angka total anonim yang publik.
+const isOwner = (u) => !!u && u.role === 'owner';
+const isManager = (u) => !!u && (u.role === 'owner' || u.role === 'leader');
+const roleLabel = (role) => role === 'owner' ? 'Pemilik Toko' : role === 'leader' ? 'Leader' : 'Crew';
+function publicStats() {
+  const row = db.prepare(
+    `SELECT COUNT(DISTINCT store_id) AS stores, COUNT(*) AS people
+     FROM users WHERE status='active'`).get();
+  return { stores: row ? row.stores : 0, people: row ? row.people : 0 };
+}
 
 function createSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
@@ -320,14 +340,14 @@ function sessionUser(req) {
 // - selain itu semua orang (termasuk crew lain dan dirinya sendiri)
 //   melihat nama tampilan pilihan user itu sendiri, atau nama login bila belum diganti.
 function effectiveName(u, viewer) {
-  if (viewer && viewer.role === 'leader' && viewer.id !== u.id && u.leader_alias) return u.leader_alias;
+  if (viewer && isManager(viewer) && viewer.id !== u.id && u.leader_alias) return u.leader_alias;
   return u.display_name || u.name;
 }
 function publicUser(u, viewer) {
   const out = { id: u.id, name: u.name, displayName: effectiveName(u, viewer),
     ownDisplayName: u.display_name || '', role: u.role, status: u.status, isMain: !!u.is_main };
-  // Alias hanya dikirim ke leader toko itu, tidak ke crew.
-  if (viewer && viewer.role === 'leader') out.leaderAlias = u.leader_alias || '';
+  // Alias hanya dikirim ke pemilik/leader toko itu, tidak ke crew.
+  if (viewer && isManager(viewer)) out.leaderAlias = u.leader_alias || '';
   return out;
 }
 function publicMe(u) {
@@ -338,11 +358,15 @@ function publicMe(u) {
   me.swapBadge = swapActionCount(u);
   me.notifSound = u.notif_sound !== 0;
   me.notifBadge = unreadNotifCount(u);
-  me.leaderCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE store_id=? AND role='leader' AND status='active'").get(u.store_id).n;
-  me.scheduleReminder = u.role === 'leader' ? scheduleReminderInfo(u) : null;
+  // leaderCount = jumlah pengelola aktif (pemilik + leader) untuk peringatan
+  // pemulihan sandi; nama lama dipertahankan agar klien lama tidak rusak.
+  me.leaderCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE store_id=? AND role IN ('owner','leader') AND status='active'").get(u.store_id).n;
+  me.managerCount = me.leaderCount;
+  me.ownerCount = db.prepare("SELECT COUNT(*) AS n FROM users WHERE store_id=? AND role='owner' AND status='active'").get(u.store_id).n;
+  me.scheduleReminder = isManager(u) ? scheduleReminderInfo(u) : null;
   me.store = { id: u.store_id, name: u.store_name };
-  // Kode undangan hanya ditunjukkan ke leader toko itu.
-  if (u.role === 'leader') me.store.inviteCode = formatCode(u.store_code);
+  // Kode undangan hanya ditunjukkan ke pemilik/leader toko itu.
+  if (isManager(u)) me.store.inviteCode = formatCode(u.store_code);
   return me;
 }
 
@@ -458,9 +482,10 @@ function notifyUsers(storeId, userIds, kind, title, body, tab, dedupeKey) {
     sendPushToUser(uid, { title, body: body || '', tab: tab || 'jadwal', kind });
   }
 }
-const leaderIds = (storeId, exceptId) => db.prepare(
-  "SELECT id FROM users WHERE store_id=? AND role='leader' AND status='active'").all(storeId)
+const managerIds = (storeId, exceptId) => db.prepare(
+  "SELECT id FROM users WHERE store_id=? AND role IN ('owner','leader') AND status='active'").all(storeId)
   .map(r => r.id).filter(id => id !== exceptId);
+const leaderIds = managerIds; // nama lama: penerima notif pengelola (pemilik + leader)
 function userDisplayById(id, viewer) {
   const u = db.prepare('SELECT id,name,display_name,leader_alias FROM users WHERE id=?').get(id);
   return u ? effectiveName(u, viewer) : 'Seseorang';
@@ -475,7 +500,7 @@ function nextWeekRange() {
   return { from: f(mon), to: f(sun) };
 }
 function scheduleReminderInfo(u) {
-  if (!u || u.role !== 'leader') return null;
+  if (!u || !isManager(u)) return null;
   const { from, to } = nextWeekRange();
   const active = db.prepare("SELECT COUNT(*) AS n FROM users WHERE store_id=? AND status='active'").get(u.store_id).n;
   const filled = db.prepare(
@@ -510,7 +535,7 @@ function scheduleRequestRows(storeId, viewer) {
      LEFT JOIN shift_types s ON s.id=r.shift_id
      WHERE r.store_id=? AND (r.visibility<>'leader' OR ?=1 OR r.user_id=?)
      ORDER BY (r.status='pending') DESC, r.date, r.id DESC LIMIT 100`)
-    .all(storeId, viewer.role === 'leader' ? 1 : 0, viewer.id)
+    .all(storeId, isManager(viewer) ? 1 : 0, viewer.id)
     .map(r => ({
       id: r.id, date: r.date, kind: r.kind, note: r.note, status: r.status, visibility: r.visibility || 'public',
       user: { id: r.user_id, role: r.u_role,
@@ -518,7 +543,7 @@ function scheduleRequestRows(storeId, viewer) {
       shift: r.shift_id ? { id: r.shift_id, name: r.shift_name || '(shift dihapus)',
         startTime: r.shift_start || '', color: r.shift_color || '#6b7280' } : null,
       isMine: r.user_id === viewer.id,
-      canDecide: viewer.role === 'leader' && r.status === 'pending',
+      canDecide: isManager(viewer) && r.status === 'pending',
       canDelete: r.user_id === viewer.id && r.status === 'pending',
       createdAt: r.created_at,
     }));
@@ -565,7 +590,7 @@ function swapActionCount(u) {
     `SELECT COUNT(*) AS n FROM swap_requests WHERE store_id=? AND (
        (status='waiting_target' AND target_id=?)
        OR (?=1 AND status='waiting_leader'))`)
-    .get(u.store_id, u.id, u.role === 'leader' ? 1 : 0);
+    .get(u.store_id, u.id, isManager(u) ? 1 : 0);
   return row ? row.n : 0;
 }
 function swapRow(id, storeId) {
@@ -595,7 +620,7 @@ function publicSwap(sw, viewer) {
     isMine: sw.requester_id === viewer.id,
     isTarget: sw.target_id === viewer.id,
     canTargetDecide: sw.status === 'waiting_target' && sw.target_id === viewer.id,
-    canLeaderDecide: sw.status === 'waiting_leader' && viewer.role === 'leader',
+    canLeaderDecide: sw.status === 'waiting_leader' && isManager(viewer),
     canCancel: SWAP_PENDING.includes(sw.status) && sw.requester_id === viewer.id,
     createdAt: sw.created_at,
   };
@@ -645,6 +670,23 @@ function loginFail(key) {
 }
 function loginOk(key) { db.prepare('DELETE FROM login_attempts WHERE key=?').run(key); }
 
+// Sandi pemilik aplikasi untuk membaca daftar saran: hanya dari variabel
+// lingkungan OWNER_PASSWORD. Bila kosong, halaman saran mati.
+function ownerPasswordOk(req) {
+  const expected = process.env.OWNER_PASSWORD || '';
+  if (!expected) return false;
+  const given = String(req.headers['x-owner-password'] || '');
+  if (!given) return false;
+  const a = crypto.createHash('sha256').update(given).digest();
+  const b = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+function ownerPasswordError(res) {
+  if (!process.env.OWNER_PASSWORD)
+    return err(res, 503, 'Halaman saran belum aktif. Pemilik aplikasi perlu mengatur variabel OWNER_PASSWORD di server (Railway: Variables) dulu.');
+  return err(res, 401, 'Sandi pemilik aplikasi salah.');
+}
+
 // ---------- API ----------
 async function api(req, res, url) {
   const p = url.pathname;
@@ -653,7 +695,7 @@ async function api(req, res, url) {
   const needLogin = () => { if (!me) { err(res, 401, 'Silakan masuk dulu.'); return true; } return false; };
   const needLeader = () => {
     if (needLogin()) return true;
-    if (me.role !== 'leader') { err(res, 403, 'Hanya leader yang bisa mengubah ini.'); return true; }
+    if (!isManager(me)) { err(res, 403, 'Hanya pemilik toko atau leader yang bisa mengubah ini.'); return true; }
     return false;
   };
   let body = {};
@@ -665,14 +707,63 @@ async function api(req, res, url) {
 
   // status awal: siapa yang sedang masuk (dan tokonya)
   if (p === '/api/state' && method === 'GET') {
-    if (me && me.role === 'leader') maybeRemindLeader(me);
-    return send(res, 200, { ok: true, me: me ? publicMe(me) : null });
+    if (me && isManager(me)) maybeRemindLeader(me);
+    return send(res, 200, { ok: true, me: me ? publicMe(me) : null, stats: publicStats() });
   }
 
-  // buat toko baru: pembuatnya jadi leader utama toko itu
+  // angka pemakai publik anonim: hanya total toko/orang aktif,
+  // tanpa nama toko atau nama orang apa pun.
+  if (p === '/api/public-stats' && method === 'GET') {
+    return send(res, 200, { ok: true, stats: publicStats() });
+  }
+
+  // saran & request fitur dari user login mana pun. Yang disimpan hanya
+  // isi saran + peran pengirim + tanggal: tanpa nama orang, tanpa nama
+  // toko, tanpa id user/toko (desentralisasi, pembuat aplikasi tidak
+  // memantau toko orang).
+  if (p === '/api/suggestions' && method === 'POST') {
+    if (needLogin()) return;
+    const text = typeof body.text === 'string' ? body.text.trim().replace(/\s+/g, ' ') : '';
+    if (text.length < 3) return err(res, 400, 'Tulis sarannya dulu ya (minimal 3 karakter).');
+    if (text.length > 500) return err(res, 400, 'Saran maksimal 500 karakter.');
+    const info = db.prepare(
+      'INSERT INTO app_suggestions (body,sender_role,status,created_at) VALUES (?,?,\'pending\',?)')
+      .run(text, me.role, now());
+    return send(res, 200, { ok: true, id: Number(info.lastInsertRowid),
+      message: 'Saranmu terkirim. Terima kasih ya!' });
+  }
+
+  // daftar saran khusus pemilik aplikasi, dibuka dengan sandi dari
+  // variabel lingkungan OWNER_PASSWORD (bukan sandi bawaan di kode).
+  // Isinya hanya saran + tanggal + peran pengirim + angka total anonim.
+  if (p === '/api/owner/suggestions' && method === 'GET') {
+    if (!ownerPasswordOk(req)) return ownerPasswordError(res);
+    const rows = db.prepare(
+      'SELECT id,body,sender_role,status,created_at,decided_at FROM app_suggestions ORDER BY (status=\'pending\') DESC, id DESC LIMIT 200')
+      .all();
+    return send(res, 200, { ok: true, stats: publicStats(), suggestions: rows.map(r => ({
+      id: r.id, text: r.body, senderRole: r.sender_role, senderRoleLabel: roleLabel(r.sender_role),
+      status: r.status, createdAt: r.created_at, decidedAt: r.decided_at })) });
+  }
+  if (p === '/api/owner/suggestions/decide' && method === 'POST') {
+    if (!ownerPasswordOk(req)) return ownerPasswordError(res);
+    if (!['done', 'rejected', 'pending'].includes(body.decision))
+      return err(res, 400, 'Keputusan tidak valid.');
+    const r = db.prepare('SELECT id FROM app_suggestions WHERE id=?').get(body.id);
+    if (!r) return err(res, 404, 'Saran tidak ditemukan.');
+    db.prepare('UPDATE app_suggestions SET status=?, decided_at=? WHERE id=?')
+      .run(body.decision, body.decision === 'pending' ? null : now(), r.id);
+    return send(res, 200, { ok: true });
+  }
+
+  // buat toko baru: pembuatnya memilih jadi Pemilik Toko atau Leader
+  // (bawaan leader agar alur lama tidak berubah); ia pengelola utama toko itu
   if (p === '/api/stores/create' && method === 'POST') {
     if (!validStoreName(body.storeName)) return err(res, 400, 'Nama toko minimal 2 karakter.');
-    if (!validName(body.name)) return err(res, 400, 'Nama leader minimal 2 karakter.');
+    if (!validName(body.name)) return err(res, 400, 'Nama kamu minimal 2 karakter.');
+    const creatorRole = body.creatorRole === undefined ? 'leader' : body.creatorRole;
+    if (!['owner', 'leader'].includes(creatorRole))
+      return err(res, 400, 'Peran pembuat toko tidak dikenal. Pilih Saya pemilik toko atau Saya leader.');
     if (!validPass(body.password)) return err(res, 400, 'Sandi minimal 4 karakter, boleh sepanjang apa pun.');
     const code = newInviteCode();
     db.exec('BEGIN');
@@ -683,15 +774,15 @@ async function api(req, res, url) {
       const storeId = Number(s.lastInsertRowid);
       const u = db.prepare(
         `INSERT INTO users (store_id,name,name_key,pass_hash,role,status,is_main,created_at)
-         VALUES (?,?,?,?,'leader','active',1,?)`)
-        .run(storeId, body.name.trim(), nameKey(body.name), hashPassword(body.password), now());
+         VALUES (?,?,?,?,?,'active',1,?)`)
+        .run(storeId, body.name.trim(), nameKey(body.name), hashPassword(body.password), creatorRole, now());
       userId = Number(u.lastInsertRowid);
       seedShifts(storeId);
       db.exec('COMMIT');
     } catch (e) { db.exec('ROLLBACK'); throw e; }
     const token = createSession(userId);
     return send(res, 200,
-      { ok: true, storeName: body.storeName.trim(), inviteCode: formatCode(code) },
+      { ok: true, storeName: body.storeName.trim(), inviteCode: formatCode(code), role: creatorRole },
       { 'Set-Cookie': cookieHeader(token) });
   }
 
@@ -764,7 +855,7 @@ async function api(req, res, url) {
       .all(me.store_id, from, to);
     const holidays = db.prepare('SELECT date FROM holidays WHERE store_id=? AND date>=? AND date<=?')
       .all(me.store_id, from, to).map(r => r.date);
-    const reminder = me.role === 'leader' ? maybeRemindLeader(me) : null;
+    const reminder = isManager(me) ? maybeRemindLeader(me) : null;
     return send(res, 200, { ok: true, me: publicMe(me), users: users.map(u => publicUser(u, me)), shifts, assignments, holidays,
       reminder, scheduleRequests: scheduleRequestRows(me.store_id, me) });
   }
@@ -813,7 +904,9 @@ async function api(req, res, url) {
     if (needLeader()) return;
     if (!validName(body.name)) return err(res, 400, 'Nama minimal 2 karakter.');
     if (!validPass(body.password)) return err(res, 400, 'Sandi minimal 4 karakter.');
-    const role = body.role === 'leader' ? 'leader' : 'crew';
+    const role = ['owner', 'leader', 'crew'].includes(body.role) ? body.role : 'crew';
+    if (role === 'owner' && !isOwner(me) && !me.is_main)
+      return err(res, 403, 'Hanya pemilik toko atau leader utama yang bisa menambah Pemilik Toko.');
     if (db.prepare("SELECT id FROM users WHERE store_id=? AND name_key=? AND status NOT IN ('rejected','kicked')")
         .get(me.store_id, nameKey(body.name)))
       return err(res, 409, 'Nama itu sudah dipakai di toko ini.');
@@ -834,22 +927,50 @@ async function api(req, res, url) {
     if (body.decision === 'reject') {
       db.prepare("UPDATE users SET status='rejected' WHERE id=?").run(u.id);
     } else {
-      const role = body.decision === 'leader' ? 'leader' : 'crew';
+      const role = ['owner', 'leader', 'crew'].includes(body.decision) ? body.decision : 'crew';
+      if (role === 'owner' && !isOwner(me) && !me.is_main)
+        return err(res, 403, 'Hanya pemilik toko atau leader utama yang bisa menerima Pemilik Toko.');
       db.prepare("UPDATE users SET status='active', role=? WHERE id=?").run(role, u.id);
     }
     return send(res, 200, { ok: true });
   }
 
-  // ubah level crew <-> leader (leader utama toko tidak bisa diturunkan)
+  // ubah peran Pemilik Toko / Leader / Crew.
+  // - Leader utama bisa mengangkat karyawan aktif jadi Pemilik Toko.
+  // - Pemilik tidak bisa diturunkan orang lain; hanya dirinya sendiri
+  //   yang bisa turun jadi Leader, dan hanya bila masih ada pengelola
+  //   aktif lain (toko tidak boleh kehilangan pengelola).
+  // - Leader utama tidak bisa diturunkan jadi Crew.
   if (p === '/api/users/role' && method === 'POST') {
     if (needLeader()) return;
     const u = db.prepare("SELECT * FROM users WHERE id=? AND store_id=? AND status='active'")
       .get(body.userId, me.store_id);
     if (!u) return err(res, 404, 'Karyawan tidak ditemukan di toko ini.');
-    if (u.is_main) return err(res, 403, 'Leader utama tidak bisa diturunkan.');
-    const role = body.role === 'leader' ? 'leader' : 'crew';
+    const role = body.role;
+    if (!['owner', 'leader', 'crew'].includes(role))
+      return err(res, 400, 'Peran tidak dikenal. Pilih Pemilik Toko, Leader, atau Crew.');
+    if (u.role === role) return send(res, 200, { ok: true, role });
+    const otherManagers = db.prepare(
+      "SELECT COUNT(*) AS n FROM users WHERE store_id=? AND status='active' AND role IN ('owner','leader') AND id<>?")
+      .get(me.store_id, u.id).n;
+    if (u.role === 'owner') {
+      if (u.id !== me.id)
+        return err(res, 403, 'Pemilik Toko tidak bisa diturunkan orang lain.');
+      if (role !== 'leader')
+        return err(res, 403, 'Pemilik Toko hanya bisa turun jadi Leader dulu.');
+      if (!otherManagers)
+        return err(res, 403, 'Kamu pemilik satu-satunya dan belum ada leader aktif lain. Angkat leader dulu supaya toko tetap punya pengelola.');
+    } else if (role === 'owner') {
+      if (!isOwner(me) && !me.is_main)
+        return err(res, 403, 'Hanya pemilik toko atau leader utama yang bisa mengangkat Pemilik Toko.');
+    } else {
+      if (u.is_main && role === 'crew')
+        return err(res, 403, 'Leader utama tidak bisa diturunkan jadi Crew.');
+      if (u.role === 'leader' && role === 'crew' && !otherManagers)
+        return err(res, 403, 'Toko harus tetap punya minimal satu pengelola aktif.');
+    }
     db.prepare('UPDATE users SET role=? WHERE id=?').run(role, u.id);
-    return send(res, 200, { ok: true });
+    return send(res, 200, { ok: true, role });
   }
 
   // kick: tidak bisa login lagi, hilang dari jadwal aktif, sesi dimatikan
@@ -857,6 +978,7 @@ async function api(req, res, url) {
     if (needLeader()) return;
     const u = db.prepare('SELECT * FROM users WHERE id=? AND store_id=?').get(body.userId, me.store_id);
     if (!u) return err(res, 404, 'Karyawan tidak ditemukan di toko ini.');
+    if (u.role === 'owner') return err(res, 403, 'Pemilik Toko tidak bisa di-kick.');
     if (u.is_main) return err(res, 403, 'Leader utama tidak bisa di-kick.');
     db.prepare("UPDATE users SET status='kicked' WHERE id=?").run(u.id);
     db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);
@@ -886,7 +1008,7 @@ async function api(req, res, url) {
     if (needLeader()) return;
     if (!validPass(body.password)) return err(res, 400, 'Sandi minimal 4 karakter.');
     const u = db.prepare('SELECT * FROM users WHERE id=? AND store_id=?').get(body.userId, me.store_id);
-    if (!u || u.is_main) return err(res, 403, 'Tidak bisa reset sandi akun ini.');
+    if (!u || u.role === 'owner' || u.is_main) return err(res, 403, 'Tidak bisa reset sandi akun ini.');
     db.prepare('UPDATE users SET pass_hash=? WHERE id=?').run(hashPassword(body.password), u.id);
     db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id);
     return send(res, 200, { ok: true });
@@ -1000,7 +1122,7 @@ async function api(req, res, url) {
   // crew hanya yang melibatkan dirinya (sebagai pengaju atau tujuan).
   if (p === '/api/swaps' && method === 'GET') {
     if (needLogin()) return;
-    const rows = me.role === 'leader'
+    const rows = isManager(me)
       ? db.prepare('SELECT id FROM swap_requests WHERE store_id=? ORDER BY id DESC LIMIT 100').all(me.store_id)
       : db.prepare(`SELECT id FROM swap_requests WHERE store_id=?
                     AND (requester_id=? OR target_id=?) ORDER BY id DESC LIMIT 100`)
@@ -1137,7 +1259,7 @@ async function api(req, res, url) {
   // ---------- notifikasi ----------
   if (p === '/api/notifications' && method === 'GET') {
     if (needLogin()) return;
-    if (me.role === 'leader') maybeRemindLeader(me);
+    if (isManager(me)) maybeRemindLeader(me);
     const rows = db.prepare(
       'SELECT id,kind,title,body,tab,is_read,created_at FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50')
       .all(me.id);
@@ -1246,15 +1368,15 @@ async function api(req, res, url) {
   // toko yang sama; tanpa email/WA.
   if (p === '/api/recovery/request' && method === 'POST') {
     const generic = { ok: true,
-      message: 'Kalau akun leader itu ada dan tokonya punya co-leader, kode pemulihan akan muncul di akun co-leader. Minta kodenya langsung ke co-leader-mu ya.' };
+      message: 'Kalau akun leader/pemilik itu ada dan tokonya punya pengelola lain, kode pemulihan akan muncul di akun pengelola lain itu. Minta kodenya langsung ke dia ya.' };
     const store = storeByCode(body.storeCode);
     const u = store
-      ? db.prepare("SELECT * FROM users WHERE store_id=? AND name_key=? AND role='leader' AND status='active'")
+      ? db.prepare("SELECT * FROM users WHERE store_id=? AND name_key=? AND role IN ('owner','leader') AND status='active'")
           .get(store.id, nameKey(body.name))
       : null;
     if (!u) return send(res, 200, generic);
     const others = leaderIds(store.id, u.id);
-    if (!others.length) return send(res, 200, generic); // cuma satu leader: tidak ada yang bisa memberi kode
+    if (!others.length) return send(res, 200, generic); // cuma satu pengelola: tidak ada yang bisa memberi kode
     // Permintaan baru membatalkan kode lama yang belum dipakai untuk akun ini.
     db.prepare('UPDATE password_recovery SET used_at=? WHERE user_id=? AND used_at IS NULL').run(now(), u.id);
     let code = '';
@@ -1266,7 +1388,7 @@ async function api(req, res, url) {
       .run(store.id, u.id, `${salt}$${recoveryCodeHash(salt, code)}`,
            encryptRecoveryCode(code), now() + 30 * 60 * 1000, now());
     notifyUsers(store.id, others, 'recovery', 'Ada permintaan pemulihan sandi',
-      `${userDisplayById(u.id, null)} lupa sandi leader. Kode pemulihannya ada di menu Karyawan/Profil kamu. Berikan langsung ke dia ya.`,
+      `${userDisplayById(u.id, null)} lupa sandi. Kode pemulihannya ada di menu Karyawan/Profil kamu. Berikan langsung ke dia ya.`,
       'karyawan');
     return send(res, 200, generic);
   }
@@ -1288,7 +1410,7 @@ async function api(req, res, url) {
     if (!validPass(body.newPassword)) return err(res, 400, 'Sandi baru minimal 4 karakter, boleh sepanjang apa pun.');
     const store = storeByCode(body.storeCode);
     const u = store
-      ? db.prepare("SELECT * FROM users WHERE store_id=? AND name_key=? AND role='leader' AND status='active'")
+      ? db.prepare("SELECT * FROM users WHERE store_id=? AND name_key=? AND role IN ('owner','leader') AND status='active'")
           .get(store.id, nameKey(body.name))
       : null;
     if (!u) return err(res, 400, failMsg);
@@ -1312,7 +1434,7 @@ async function api(req, res, url) {
     db.prepare('UPDATE users SET pass_hash=? WHERE id=?').run(hashPassword(body.newPassword), u.id);
     db.prepare('UPDATE password_recovery SET used_at=? WHERE id=?').run(now(), rec.id);
     db.prepare('DELETE FROM sessions WHERE user_id=?').run(u.id); // sesi lama dimatikan
-    notifyUsers(store.id, leaderIds(store.id, u.id), 'recovery', 'Sandi leader sudah diganti',
+    notifyUsers(store.id, leaderIds(store.id, u.id), 'recovery', 'Sandi pengelola sudah diganti',
       `${userDisplayById(u.id, null)} sudah mengganti sandinya lewat kode pemulihan.`, 'karyawan');
     return send(res, 200, { ok: true, message: 'Sandi berhasil diganti. Silakan masuk pakai sandi baru.' });
   }
@@ -2403,7 +2525,9 @@ const indexHtml = [
   "<script>",
   "const $ = (s, el=document) => el.querySelector(s);",
   "const app = $('#app');",
-  "let me = null, tab = 'jadwal', weekOffset = 0, board = null, userList = [], swapData = null;",
+  "let me = null, tab = 'jadwal', weekOffset = 0, board = null, userList = [], swapData = null, publicStats = null;",
+  "const isManager = u => !!u && (u.role==='owner' || u.role==='leader');",
+  "const roleLabel = r => r==='owner' ? 'Pemilik Toko' : r==='leader' ? 'Leader' : 'Crew';",
   "const THEMES = [",
   "  ['gelap','Gelap','linear-gradient(135deg,#0f766e 45%,#16241e 45%)'],",
   "  ['terang','Terang','linear-gradient(135deg,#ea580c 45%,#fff6ea 45%)'],",
@@ -2569,7 +2693,7 @@ const indexHtml = [
   "// ---------- layar masuk / daftar / setup ----------",
   "async function boot(){",
   "  const s = await api('/api/state');",
-  "  me = s.me;",
+  "  me = s.me; publicStats = s.stats || null;",
   "  applyTheme(me ? me.theme : 'gelap');",
   "  setSwapBadge(me ? me.swapBadge : 0);",
   "  setNotifBadge(me ? me.notifBadge : 0);",
@@ -2579,7 +2703,8 @@ const indexHtml = [
   "function viewHome(){",
   "  shellAuth(`<div class=\"card\">",
   "    <h2>Selamat datang</h2>",
-  "    <p class=\"muted\">Pengatur jadwal shift untuk toko apa pun. Tiap toko punya leader, crew, dan jadwal sendiri-sendiri.</p>",
+  "    <p class=\"muted\">Pengatur jadwal shift untuk toko apa pun. Tiap toko punya pemilik/leader, crew, dan jadwal sendiri-sendiri.</p>",
+  "    ${publicStats ? `<p class=\"muted\"><b>Sudah dipakai ${publicStats.stores} toko • ${publicStats.people} orang</b></p>` : ''}",
   "    <button class=\"btn authchoice\" id=\"toLogin\">Masuk</button>",
   "    <button class=\"btn secondary authchoice\" id=\"toCreate\">Buat toko baru</button>",
   "    <button class=\"btn secondary authchoice\" id=\"toRegister\">Daftar jadi crew</button>",
@@ -2601,21 +2726,25 @@ const indexHtml = [
   "function viewCreateStore(){",
   "  shellAuth(`<div class=\"card\">",
   "    <h2>Buat toko baru</h2>",
-  "    <p class=\"muted\">Kamu jadi leader utama di tokomu sendiri. Setelah toko dibuat, kamu dapat kode undangan untuk crew-mu daftar.</p>",
+  "    <p class=\"muted\">Setelah toko dibuat, kamu dapat kode undangan untuk crew-mu daftar.</p>",
   "    <label>Nama toko</label><input id=\"storeName\" placeholder=\"Contoh: Toko Berkah\">",
-  "    <label>Nama leader</label><input id=\"name\" autocomplete=\"username\" placeholder=\"Nama kamu\">",
+  "    <label>Nama kamu</label><input id=\"name\" autocomplete=\"username\" placeholder=\"Nama kamu\">",
+  "    <label>Peran kamu di toko ini</label><select id=\"creatorRole\">",
+  "      <option value=\"leader\" selected>Saya leader</option>",
+  "      <option value=\"owner\">Saya pemilik toko</option></select>",
+  "    <p class=\"muted\" style=\"margin-top:8px\">Pemilik toko di atas leader: bisa melihat semua dan mengelola orang. Leader yang memimpin crew dan mengatur jadwal harian.</p>",
   "    ${passField('pass','Sandi (minimal 4 karakter, tanpa batas)')}",
   "    ${passField('pass2','Ulangi sandi')}",
   "    <div class=\"error\" id=\"err\"></div>",
   "    <button class=\"btn\" id=\"go\">Buat Toko &amp; Masuk</button>",
   "    <button class=\"link\" id=\"back\">← Kembali</button>",
-  "    <p class=\"muted\" style=\"margin-top:12px\">Shift bawaan Pagi, Middle, Siang, dan Libur langsung dibuat untuk tokomu. Jaga sandi leader baik-baik.</p>",
+  "    <p class=\"muted\" style=\"margin-top:12px\">Shift bawaan Pagi, Middle, Siang, dan Libur langsung dibuat untuk tokomu. Jaga sandimu baik-baik.</p>",
   "  </div>`);",
   "  $('#back').onclick = viewHome;",
   "  $('#go').onclick = async () => {",
   "    try {",
   "      if ($('#pass').value !== $('#pass2').value) throw new Error('Sandi ulangan tidak sama.');",
-  "      const r = await api('/api/stores/create', {storeName:$('#storeName').value, name:$('#name').value, password:$('#pass').value});",
+  "      const r = await api('/api/stores/create', {storeName:$('#storeName').value, name:$('#name').value, password:$('#pass').value, creatorRole:$('#creatorRole').value});",
   "      shellAuth(`<div class=\"card\">",
   "        <h2>Toko ${esc(r.storeName)} jadi! 🎉</h2>",
   "        <p class=\"muted\">Ini kode undangan tokomu. Kasih kode ini ke crew supaya mereka bisa daftar jadi crew di tokomu:</p>",
@@ -2656,13 +2785,13 @@ const indexHtml = [
   "function viewRecovery(){",
   "  shellAuth(`<div class=\"card\">",
   "    <h2>Lupa sandi leader?</h2>",
-  "    <p class=\"muted\">Tanpa email/WA. Minta kode pemulihan di bawah, kodenya muncul di akun <b>co-leader</b> (leader lain) toko yang sama. Minta kode itu langsung ke co-leader-mu, lalu masukkan di sini untuk membuat sandi baru. Kode berlaku 30 menit dan cuma bisa dipakai sekali.</p>",
-  "    <p class=\"muted\">Kalau tokomu baru punya satu leader, tidak ada co-leader yang bisa memberi kode. Tambah co-leader selagi masih bisa masuk ya, biar aman.</p>",
+  "    <p class=\"muted\">Tanpa email/WA. Minta kode pemulihan di bawah, kodenya muncul di akun <b>pengelola lain</b> (pemilik toko/leader lain) toko yang sama. Minta kode itu langsung ke dia, lalu masukkan di sini untuk membuat sandi baru. Kode berlaku 30 menit dan cuma bisa dipakai sekali.</p>",
+  "    <p class=\"muted\">Kalau tokomu baru punya satu pengelola, tidak ada yang bisa memberi kode. Tambah co-leader selagi masih bisa masuk ya, biar aman.</p>",
   "    <label>Kode toko</label><input id=\"recStoreCode\" placeholder=\"Contoh: ABCD-2345\" style=\"text-transform:uppercase\">",
-  "    <label>Nama leader</label><input id=\"recName\" autocomplete=\"username\" placeholder=\"Nama leader yang lupa sandi\">",
+  "    <label>Nama leader/pemilik toko</label><input id=\"recName\" autocomplete=\"username\" placeholder=\"Nama yang lupa sandi\">",
   "    <div class=\"error\" id=\"err\"></div><div class=\"okmsg\" id=\"ok\"></div>",
-  "    <button class=\"btn secondary\" id=\"recRequest\">Minta Kode Pemulihan ke Co-Leader</button>",
-  "    <label>Kode pemulihan dari co-leader</label><input id=\"recCode\" placeholder=\"Contoh: K7M2QX\" style=\"text-transform:uppercase\">",
+  "    <button class=\"btn secondary\" id=\"recRequest\">Minta Kode Pemulihan</button>",
+  "    <label>Kode pemulihan dari pengelola lain</label><input id=\"recCode\" placeholder=\"Contoh: K7M2QX\" style=\"text-transform:uppercase\">",
   "    ${passField('recNewPass','Sandi baru (minimal 4 karakter, tanpa batas)')}",
   "    ${passField('recNewPass2','Ulangi sandi baru')}",
   "    <button class=\"btn\" id=\"recReset\">Ganti Sandi</button>",
@@ -2711,7 +2840,7 @@ const indexHtml = [
   "",
   "// ---------- aplikasi ----------",
   "function enterApp(){",
-  "  $('#headerSub').textContent = `${me.store ? me.store.name + ' • ' : ''}` + (me.displayName||me.name) + ` • ${me.role==='leader'?'Leader':'Crew'}`;",
+  "  $('#headerSub').textContent = `${me.store ? me.store.name + ' • ' : ''}` + (me.displayName||me.name) + ` • ${roleLabel(me.role)}`;",
   "  $('#bottomNav').classList.remove('hidden');",
   "  document.querySelectorAll('#bottomNav button').forEach(b=>{",
   "    b.classList.toggle('active', b.dataset.tab===tab);",
@@ -2747,7 +2876,7 @@ const indexHtml = [
   "  board.assignments.forEach(a=>assign[a.user_id+'|'+a.date]=a.shift_id);",
   "  const todayStr = dateStr(new Date());",
   "  const myToday = shiftById[assign[me.id+'|'+todayStr]];",
-  "  const leader = me.role==='leader';",
+  "  const leader = isManager(me);",
   "  const nowD = new Date();",
   "",
   "  let html = '';",
@@ -2776,7 +2905,7 @@ const indexHtml = [
   "    html += `<tr class=\"${u.id===me.id?'ownrow':''}\"><td><div class=\"whocell\">`",
   "      + `<span class=\"avatar\" style=\"background:${avatarColors[Math.abs(u.id)%avatarColors.length]}\">${esc(full[0].toUpperCase())}</span>`",
   "      + `<span class=\"whotext\"><span class=\"whoname\" title=\"${esc(full)}\">${esc(full)}</span>`",
-  "      + `<span class=\"whorole\">${u.role==='leader'?'Leader':'Crew'}${u.id===me.id?' (kamu)':''}</span></span></div></td>`;",
+  "      + `<span class=\"whorole\">${roleLabel(u.role)}${u.id===me.id?' (kamu)':''}</span></span></div></td>`;",
   "    days.forEach(d=>{",
   "      const ds=dateStr(d), isToday=ds===todayStr;",
   "      const sh = shiftById[assign[u.id+'|'+ds]];",
@@ -2796,7 +2925,7 @@ const indexHtml = [
   "  html += `</tbody></table></div>`;",
   "  html += leader",
   "    ? `<p class=\"muted hint\">Ketuk sel karyawan untuk mengatur shiftnya, sel <b>+</b> untuk yang belum terjadwal. Ketuk tanggal untuk menandai libur toko.</p>`",
-  "    : `<p class=\"muted hint\">Kamu bisa melihat jadwal di sini. Yang mengatur jadwal adalah leader.</p>`;",
+  "    : `<p class=\"muted hint\">Kamu bisa melihat jadwal di sini. Yang mengatur jadwal adalah pemilik toko/leader.</p>`;",
   "  html += scheduleRequestsHtml(board.scheduleRequests || []);",
   "  app.innerHTML = html;",
   "}",
@@ -2813,7 +2942,7 @@ const indexHtml = [
   "}",
   "function scheduleRequestsHtml(requests){",
   "  let html = `<div class=\"card\"><h2>Request Jadwal</h2>",
-  "    <p class=\"muted\">Catatan request di bawah jadwal. Yang publik bisa dibaca semua orang di toko ini; yang 🔒 hanya leader & co-leader.</p>",
+  "    <p class=\"muted\">Catatan request di bawah jadwal. Yang publik bisa dibaca semua orang di toko ini; yang 🔒 hanya pemilik toko, leader & co-leader.</p>",
   "    <button class=\"btn small\" onclick=\"openRequestForm()\">+ Request Jadwal</button>`;",
   "  if (requests.length) html += requests.map(r=>`<div class=\"rowitem\"><div class=\"grow swapline\">",
   "      <b>${esc(r.user.displayName)}</b> • ${esc(reqKindLabel(r))}<br>",
@@ -2830,7 +2959,7 @@ const indexHtml = [
   "function openRequestForm(){",
   "  const tomorrow = dateStr(new Date(Date.now()+DAY));",
   "  openSheet(`<h3>Request Jadwal</h3>",
-  "    <p class=\"muted\">Crew, leader, dan co-leader bisa request jadwal untuk dirinya. Leader yang menandai sudah diatur/ditolak.</p>",
+  "    <p class=\"muted\">Crew, leader, co-leader, dan pemilik toko bisa request jadwal untuk dirinya. Pemilik/leader yang menandai sudah diatur/ditolak.</p>",
   "    <label>Tanggal</label><input type=\"date\" id=\"reqDate\" value=\"${tomorrow}\">",
   "    <label>Jenis request</label><select id=\"reqKind\">",
   "      <option value=\"libur\">Minta libur</option>",
@@ -2842,7 +2971,7 @@ const indexHtml = [
   "    <textarea id=\"reqNote\" maxlength=\"200\" rows=\"2\" placeholder=\"Contoh: ada acara keluarga / bisa masuk Middle\"></textarea>",
   "    <label>Siapa yang bisa membaca?</label><select id=\"reqVisibility\">",
   "      <option value=\"public\">Semua orang bisa baca</option>",
-  "      <option value=\"leader\">🔒 Hanya leader & co-leader</option></select>",
+  "      <option value=\"leader\">🔒 Hanya pemilik toko, leader & co-leader</option></select>",
   "    <div class=\"error\" id=\"reqErr\"></div>",
   "    <button class=\"btn\" id=\"reqSubmit\">Kirim Request Jadwal</button>",
   "    <button class=\"btn secondary\" onclick=\"closeSheet()\">Batal</button>`);",
@@ -2932,7 +3061,7 @@ const indexHtml = [
   "  if (!swapData) return '';",
   "  const mine = swapData.myAssignments, cols = swapData.colleagues.filter(c=>c.assignments.length);",
   "  let html = `<div class=\"card\"><h2>Tukar Shift</h2>",
-  "    <p class=\"muted\">Ajukan tukar shift dengan teman: temanmu setuju dulu, lalu leader memberi persetujuan akhir. Jadwal tertukar otomatis kalau leader menyetujui.</p>`;",
+  "    <p class=\"muted\">Ajukan tukar shift dengan teman: temanmu setuju dulu, lalu pemilik toko/leader memberi persetujuan akhir. Jadwal tertukar otomatis kalau leader menyetujui.</p>`;",
   "  if (mine.length && cols.length){",
   "    html += `<label>Shift kamu yang mau ditukar</label><select id=\"swapMyDate\">",
   "      ${mine.map(a=>`<option value=\"${a.date}\">${fmtLongDate(a.date)} — ${esc(a.shiftName)}${a.startTime?' '+a.startTime.replace(':','.') : ''}</option>`).join('')}</select>",
@@ -2947,7 +3076,7 @@ const indexHtml = [
   "  const incoming = swapData.swaps.filter(sw=>sw.canTargetDecide);",
   "  if (incoming.length) html += `<h2 style=\"margin-top:18px\">Permintaan tukar untukmu (${incoming.length})</h2>` + incoming.map(swapRowHtml).join('');",
   "  const forLeader = swapData.swaps.filter(sw=>sw.canLeaderDecide);",
-  "  if (forLeader.length) html += `<h2 style=\"margin-top:18px\">Menunggu persetujuan leader (${forLeader.length})</h2>` + forLeader.map(swapRowHtml).join('');",
+  "  if (forLeader.length) html += `<h2 style=\"margin-top:18px\">Menunggu persetujuan pemilik/leader (${forLeader.length})</h2>` + forLeader.map(swapRowHtml).join('');",
   "  const shown = new Set([...incoming, ...forLeader].map(sw=>sw.id));",
   "  const rest = swapData.swaps.filter(sw=>!shown.has(sw.id));",
   "  if (rest.length) html += `<h2 style=\"margin-top:18px\">Status tukar shift</h2>` + rest.map(swapRowHtml).join('');",
@@ -2990,8 +3119,8 @@ const indexHtml = [
   "",
   "// ---------- karyawan ----------",
   "async function viewUsers(){",
-  "  if (me.role!=='leader'){",
-  "    app.innerHTML = `<div class=\"card\"><h2>Karyawan</h2><p class=\"muted\">Menu ini khusus leader. Kamu bisa melihat jadwal di menu Jadwal.</p></div>`;",
+  "  if (!isManager(me)){",
+  "    app.innerHTML = `<div class=\"card\"><h2>Karyawan</h2><p class=\"muted\">Menu ini khusus pemilik toko dan leader. Kamu bisa melihat jadwal di menu Jadwal.</p></div>`;",
   "    return;",
   "  }",
   "  const data = await api('/api/users');",
@@ -3000,7 +3129,7 @@ const indexHtml = [
   "  try {",
   "    const rec = await api('/api/recovery/pending');",
   "    if (rec.pending.length) recoveryHtml = `<div class=\"card\"><h2>🔑 Kode pemulihan sandi</h2>",
-  "      <p class=\"muted\">Leader berikut lupa sandi. Berikan kodenya langsung ke dia ya, jangan dibagikan ke orang lain. Kode berlaku 30 menit, sekali pakai.</p>`",
+  "      <p class=\"muted\">Pengelola berikut lupa sandi. Berikan kodenya langsung ke dia ya, jangan dibagikan ke orang lain. Kode berlaku 30 menit, sekali pakai.</p>`",
   "      + rec.pending.map(r=>`<div class=\"rowitem\"><div class=\"grow\"><b>${esc(r.displayName)}</b></div>",
   "          <span class=\"codebox\" style=\"margin:0;padding:8px 14px;font-size:20px\">${esc(r.code||'')}</span></div>`).join('')",
   "      + `</div>`;",
@@ -3022,6 +3151,7 @@ const indexHtml = [
   "        <button class=\"btn small secondary\" onclick=\"renameAlias(${u.id})\">Ganti Nama Tampilan</button>",
   "        <button class=\"btn small\" onclick=\"approve(${u.id},'crew')\">Terima Crew</button>",
   "        <button class=\"btn small\" onclick=\"approve(${u.id},'leader')\">Terima Leader</button>",
+  "        ${(me.role==='owner'||me.isMain) ? `<button class=\"btn small\" onclick=\"approve(${u.id},'owner')\">Terima Pemilik Toko</button>` : ''}",
   "        <button class=\"btn small danger\" onclick=\"approve(${u.id},'reject')\">Tolak</button></div>`;",
   "    });",
   "    html += `</div>`;",
@@ -3030,20 +3160,25 @@ const indexHtml = [
   "    <label>Nama</label><input id=\"newName\" placeholder=\"Nama karyawan\">",
   "    ${passField('newPass','Sandi awal (minimal 4 karakter)')}",
   "    <label>Level</label><select id=\"newRole\">",
-  "      <option value=\"crew\">Crew (lihat saja)</option><option value=\"leader\">Leader (bisa mengatur)</option></select>",
+  "      <option value=\"crew\">Crew (lihat saja)</option><option value=\"leader\">Leader (bisa mengatur)</option>${(me.role==='owner'||me.isMain)?'<option value=\"owner\">Pemilik Toko</option>':''}</select>",
   "    <div class=\"error\" id=\"err\"></div>",
   "    <button class=\"btn\" id=\"addUser\">+ Tambah Karyawan</button></div>`;",
   "  html += `<div class=\"card\"><h2>Karyawan aktif</h2>`;",
   "  active.forEach(u=>{",
   "    html += `<div class=\"rowitem\"><span class=\"avatar\">${esc((u.displayName||u.name)[0].toUpperCase())}</span>",
   "      <div class=\"grow\"><b>${esc(u.displayName||u.name)}</b>${u.id===me.id?' <span class=\"muted\">(kamu)</span>':''}<br><span class=\"muted\">nama login: ${esc(u.name)}</span><br>",
-  "      <span class=\"muted\">${u.isMain?'Leader utama':u.role==='leader'?'Leader':'Crew'}</span></div>",
-  "      <span class=\"pill ${u.role==='crew'?'crew':''}\">${u.role==='leader'?'Leader':'Crew'}</span>`;",
+  "      <span class=\"muted\">${u.role==='owner'?'Pemilik Toko':u.isMain?'Leader utama':roleLabel(u.role)}</span></div>",
+  "      <span class=\"pill ${u.role==='crew'?'crew':''}\">${roleLabel(u.role)}</span>`;",
   "    if (u.id!==me.id) html += `<button class=\"btn small secondary\" onclick=\"renameAlias(${u.id})\">Ganti Nama Tampilan</button>`;",
-  "    if (!u.isMain && u.id!==me.id){",
-  "      html += `<button class=\"btn small secondary\" onclick=\"setRole(${u.id},'${u.role==='leader'?'crew':'leader'}')\">${u.role==='leader'?'Jadikan Crew':'Jadikan Leader'}</button>",
-  "        <button class=\"btn small secondary\" onclick=\"resetPass(${u.id})\">Reset Sandi</button>",
+  "    if (u.role==='owner' && u.id===me.id){",
+  "      html += `<button class=\"btn small secondary\" onclick=\"setRole(${u.id},'leader')\">Turun Jadi Leader</button>`;",
+  "    } else if (u.role!=='owner' && u.id!==me.id){",
+  "      if (!u.isMain) html += `<button class=\"btn small secondary\" onclick=\"setRole(${u.id},'${u.role==='leader'?'crew':'leader'}')\">${u.role==='leader'?'Jadikan Crew':'Jadikan Leader'}</button>`;",
+  "      if (me.role==='owner'||me.isMain) html += `<button class=\"btn small secondary\" onclick=\"setRole(${u.id},'owner')\">Angkat Pemilik Toko</button>`;",
+  "      if (!u.isMain) html += `<button class=\"btn small secondary\" onclick=\"resetPass(${u.id})\">Reset Sandi</button>",
   "        <button class=\"btn small danger\" onclick=\"kick(${u.id})\">Kick</button>`;",
+  "    } else if (u.id===me.id && me.isMain && me.role==='leader'){",
+  "      html += `<button class=\"btn small secondary\" onclick=\"setRole(${u.id},'owner')\">Angkat Saya Pemilik Toko</button>`;",
   "    }",
   "    html += `</div>`;",
   "  });",
@@ -3066,7 +3201,13 @@ const indexHtml = [
   "  alert('Kode baru tokomu: ' + r.inviteCode);",
   "  viewUsers();",
   "}",
-  "async function setRole(id, role){ await api('/api/users/role', {userId:id, role}); viewUsers(); }",
+  "async function setRole(id, role){",
+  "  const u=userList.find(x=>x.id===id); const name=u?(u.displayName||u.name):'';",
+  "  if (role==='owner' && !confirm(`Angkat ${name} jadi Pemilik Toko? Pemilik toko di atas leader dan tidak bisa di-kick/diturunkan orang lain.`)) return;",
+  "  if (u && u.role==='owner' && role==='leader' && !confirm('Turun jadi Leader? Kamu tidak lagi jadi Pemilik Toko.')) return;",
+  "  try{ await api('/api/users/role', {userId:id, role}); if (id===me.id) { const s=await api('/api/state'); me=s.me; enterApp(); } else viewUsers(); }",
+  "  catch(e){ alert(e.message); }",
+  "}",
   "async function kick(id){",
   "  const u=userList.find(x=>x.id===id); const name=u?(u.displayName||u.name):'';",
   "  if (!confirm(`Kick ${name}? Dia tidak bisa masuk lagi dan hilang dari jadwal.`)) return;",
@@ -3087,8 +3228,8 @@ const indexHtml = [
   "function renameAlias(id){",
   "  const u=userList.find(x=>x.id===id); if(!u) return;",
   "  openSheet(`<h3>Ganti nama tampilan</h3>",
-  "    <p class=\"muted\">Nama ini hanya tampil di kamu sebagai leader. ${esc(u.name)} tetap melihat nama pilihannya sendiri, crew lain juga melihat nama pilihannya.</p>",
-  "    <label>Nama tampilan versi leader</label><input id=\"aliasName\" maxlength=\"40\" value=\"${esc(u.leaderAlias||'')}\" placeholder=\"${esc(u.ownDisplayName||u.name)}\">",
+  "    <p class=\"muted\">Nama ini hanya tampil di kamu sebagai pemilik/leader. ${esc(u.name)} tetap melihat nama pilihannya sendiri, crew lain juga melihat nama pilihannya.</p>",
+  "    <label>Nama tampilan versi pemilik/leader</label><input id=\"aliasName\" maxlength=\"40\" value=\"${esc(u.leaderAlias||'')}\" placeholder=\"${esc(u.ownDisplayName||u.name)}\">",
   "    <p class=\"muted\" style=\"margin-top:8px\">Kosongkan lalu simpan untuk menghapus dan kembali ke nama pilihannya.</p>",
   "    <div class=\"error\" id=\"err\"></div>",
   "    <button class=\"btn\" onclick=\"doRenameAlias(${id})\">Simpan</button>",
@@ -3102,7 +3243,7 @@ const indexHtml = [
   "// ---------- shift custom ----------",
   "async function viewShifts(){",
   "  const {shifts} = await api('/api/shifts');",
-  "  const leader = me.role==='leader';",
+  "  const leader = isManager(me);",
   "  let html = `<div class=\"card\"><h2>Jenis shift</h2>",
   "    <p class=\"muted\">${leader?'Buat shift custom sendiri, misalnya Middle, lengkap dengan jam dan warnanya.':'Jenis shift yang dipakai di jadwal.'}</p>`;",
   "  shifts.forEach(s=>{",
@@ -3173,7 +3314,7 @@ const indexHtml = [
   "function viewProfile(){",
   "  app.innerHTML = `<div class=\"card\"><h2>Profil</h2>",
   "    <div class=\"rowitem\"><span class=\"avatar\">${esc((me.displayName||me.name)[0].toUpperCase())}</span>",
-  "    <div class=\"grow\"><b>${esc(me.displayName||me.name)}</b><br><span class=\"muted\">${me.isMain?'Leader utama':me.role==='leader'?'Leader':'Crew'}${me.store?' • '+esc(me.store.name):''}<br>nama login: ${esc(me.name)}</span></div></div>",
+  "    <div class=\"grow\"><b>${esc(me.displayName||me.name)}</b><br><span class=\"muted\">${me.role==='owner'?'Pemilik Toko':me.isMain?'Leader utama':roleLabel(me.role)}${me.store?' • '+esc(me.store.name):''}<br>nama login: ${esc(me.name)}</span></div></div>",
   "    <label>Nama tampilan saya</label><input id=\"myDisplayName\" maxlength=\"40\" value=\"${esc(me.ownDisplayName||'')}\" placeholder=\"${esc(me.name)}\">",
   "    <p class=\"muted\" style=\"margin-top:8px\">Nama ini yang tampil di jadwal. Nama login tetap dipakai untuk masuk. Kosongkan untuk kembali memakai nama login.</p>",
   "    <div class=\"error\" id=\"errName\"></div><div class=\"okmsg\" id=\"okName\"></div>",
@@ -3200,7 +3341,12 @@ const indexHtml = [
   "    <p class=\"muted\" style=\"margin-top:8px\">Aktifkan notifikasi supaya tetap dapat pemberitahuan walau aplikasi ditutup. HP akan minta izin dulu.</p>",
   "    <div class=\"error\" id=\"errNotif\"></div><div class=\"okmsg\" id=\"okNotif\"></div>",
   "    <div id=\"recoveryPending\"></div>",
-  "    ${me.role==='leader' && me.leaderCount < 2 ? `<p class=\"muted\" style=\"margin-top:10px\">⚠️ Tokomu baru punya satu leader. Tambah co-leader di menu Karyawan biar aman: kalau kamu lupa sandi, kode pemulihannya muncul di akun co-leader.</p>` : ''}",
+  "    <label>Saran &amp; Request Fitur</label>",
+  "    <textarea id=\"appSuggestion\" maxlength=\"500\" rows=\"3\" placeholder=\"Contoh: minta fitur absen GPS / pengingat sebelum shift\"></textarea>",
+  "    <p class=\"muted\" style=\"margin-top:8px\">Saran pengembangan aplikasi terkirim tanpa nama orang dan tanpa nama toko; yang terbaca pembuat aplikasi hanya isi saran dan peranmu.</p>",
+  "    <div class=\"error\" id=\"errSuggestion\"></div><div class=\"okmsg\" id=\"okSuggestion\"></div>",
+  "    <button type=\"button\" class=\"btn secondary\" id=\"sendSuggestion\">Kirim Saran</button>",
+  "    ${isManager(me) && me.leaderCount < 2 ? `<p class=\"muted\" style=\"margin-top:10px\">⚠️ Tokomu baru punya satu pengelola. Tambah co-leader di menu Karyawan biar aman: kalau kamu lupa sandi, kode pemulihannya muncul di akun pengelola lain.</p>` : ''}",
   "    ${me.store && me.store.inviteCode ? `<p class=\"muted\">Kode undangan tokomu:</p><div class=\"codebox\">${esc(me.store.inviteCode)}</div>` : ''}",
   "    ${passField('oldPass','Sandi lama')}",
   "    ${passField('newPass2','Sandi baru (minimal 4 karakter, tanpa batas)')}",
@@ -3284,12 +3430,18 @@ const indexHtml = [
   "    } catch(e){ $('#errNotif').textContent=e.message; $('#okNotif').textContent=''; }",
   "  };",
   "  $('#testSound').onclick = ()=>{ const keep=me.notifSound; me.notifSound=true; playNotifSound('swap_request'); setTimeout(()=>playNotifSound('reminder'),700); me.notifSound=keep; };",
-  "  if (me.role==='leader') (async ()=>{",
+  "  $('#sendSuggestion').onclick = async ()=>{",
+  "    try {",
+  "      const r = await api('/api/suggestions', {text:$('#appSuggestion').value});",
+  "      $('#appSuggestion').value=''; $('#okSuggestion').textContent=r.message; $('#errSuggestion').textContent='';",
+  "    } catch(e){ $('#errSuggestion').textContent=e.message; $('#okSuggestion').textContent=''; }",
+  "  };",
+  "  if (isManager(me)) (async ()=>{",
   "    try {",
   "      const rec = await api('/api/recovery/pending');",
   "      const box = $('#recoveryPending'); if (!box || !rec.pending.length) return;",
   "      box.innerHTML = `<label>🔑 Kode pemulihan sandi</label>",
-  "        <p class=\"muted\">Berikan kode ini langsung ke leader yang lupa sandi. Berlaku 30 menit, sekali pakai.</p>`",
+  "        <p class=\"muted\">Berikan kode ini langsung ke pengelola yang lupa sandi. Berlaku 30 menit, sekali pakai.</p>`",
   "        + rec.pending.map(r=>`<div class=\"rowitem\"><div class=\"grow\"><b>${esc(r.displayName)}</b></div>",
   "            <span class=\"codebox\" style=\"margin:0;padding:8px 14px;font-size:20px\">${esc(r.code||'')}</span></div>`).join('');",
   "    } catch {}",
@@ -3304,11 +3456,78 @@ const indexHtml = [
   "</html>",
   ""
 ].join('\n');
+
+// Halaman daftar saran khusus pemilik aplikasi (/saran-owner).
+// Sandi dimasukkan di halaman dan dikirim lewat header, tidak di URL.
+// Isinya hanya saran + tanggal + peran pengirim + angka total anonim:
+// tanpa nama toko, tanpa nama orang, tanpa statistik per toko.
+const ownerSuggestionsHtml = `<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saran & Request Fitur — Pemilik Aplikasi</title>
+<style>
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#10201a;color:#eef7f2}
+main{max-width:760px;margin:0 auto;padding:18px 14px 60px}
+.card{background:#183128;border:1px solid #2c5545;border-radius:16px;padding:16px;margin-bottom:14px}
+.muted{color:#b7d2c4;line-height:1.5} label{display:block;margin:12px 0 6px}
+input{width:100%;box-sizing:border-box;padding:13px;border-radius:12px;border:1px solid #3a6b57;background:#0d1d16;color:#fff;font-size:16px}
+button{padding:11px 16px;border:none;border-radius:12px;background:#0d9488;color:#fff;font-weight:700;cursor:pointer;margin:8px 8px 0 0}
+button.secondary{background:#24473a} button.danger{background:#b91c1c}
+.pill{font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;background:#713f12;color:#fde68a}
+.pill.done{background:#14532d;color:#86efac}.pill.rejected{background:#450a0a;color:#fca5a5}
+.error{color:#fca5a5;min-height:20px;margin-top:10px}
+</style></head><body><main>
+<div class="card"><h1>Saran &amp; Request Fitur</h1>
+<p class="muted">Halaman khusus pemilik aplikasi. Yang tampil hanya isi saran, tanggal, dan peran pengirim (Pemilik Toko/Leader/Crew), plus angka total pemakai. Nama toko dan nama orang tidak ditampilkan.</p>
+<label>Sandi pemilik aplikasi</label>
+<input id="pw" type="password" autocomplete="current-password" placeholder="Sandi dari OWNER_PASSWORD">
+<button id="load">Buka Daftar Saran</button>
+<div class="error" id="err"></div><p class="muted" id="stats"></p></div>
+<div id="list"></div>
+</main><script>
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path, body){
+  const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json','X-Owner-Password':$('#pw').value},body:body?JSON.stringify(body):undefined});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.error||'Gagal membuka daftar saran.');
+  return d;
+}
+function statusLabel(st){return st==='done'?'Sudah dibuat':st==='rejected'?'Ditolak':'Menunggu';}
+async function load(){
+  $('#err').textContent='';
+  try{
+    const d=await api('/api/owner/suggestions');
+    $('#stats').textContent='Sudah dipakai '+d.stats.stores+' toko • '+d.stats.people+' orang';
+    $('#list').innerHTML=d.suggestions.length?d.suggestions.map(x=>
+      '<div class="card"><p>'+esc(x.text)+'</p><p class="muted">'+esc(x.senderRoleLabel)+' • '+
+      new Date(x.createdAt).toLocaleString('id-ID')+' <span class="pill '+esc(x.status)+'">'+statusLabel(x.status)+'</span></p>'+
+      '<button onclick="decide('+x.id+',\'done\')">Sudah dibuat</button>'+
+      '<button class="danger" onclick="decide('+x.id+',\'rejected\')">Tolak</button>'+
+      (x.status!=='pending'?'<button class="secondary" onclick="decide('+x.id+',\'pending\')">Buka lagi</button>':'')+
+      '</div>').join('')
+      :'<div class="card"><p class="muted">Belum ada saran masuk.</p></div>';
+  }catch(e){$('#err').textContent=e.message;$('#list').innerHTML='';}
+}
+async function decide(id,decision){
+  try{await api('/api/owner/suggestions/decide',{id,decision});load();}
+  catch(e){$('#err').textContent=e.message;}
+}
+$('#load').onclick=load;
+$('#pw').addEventListener('keydown',e=>{if(e.key==='Enter')load();});
+</script></body></html>`;
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     if (url.pathname === '/healthz') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
+    if (url.pathname === '/saran-owner') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin',
+        'Cache-Control': 'no-store' });
+      return res.end(ownerSuggestionsHtml);
+    }
     if (url.pathname === '/manifest.webmanifest') {
       res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' });
       return res.end(manifestJson);
